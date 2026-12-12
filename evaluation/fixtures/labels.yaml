@@ -1,0 +1,19 @@
+schema_version: 3
+protocol_version: "3.0"
+id: T-001-initial
+status: paused
+goal: "Give local exports a short label"
+scope: ["labels.txt"]
+non_goals: ["Keep stored keys unchanged"]
+acceptance: ["The sample displays Qty for quantity"]
+risk: low
+risk_reasons: [local-reversible]
+protected_paths: []
+context_refs: []
+decision_refs: [work/active/T-001-initial/decision.md]
+evidence_refs: []
+handoff_ref: work/active/T-001-initial/handoff.md
+handoff_current: true
+review_ref: work/active/T-001-initial/review.md
+review_current: true
+updated: "2026-01-01"
