@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import csv
+import re
 from itertools import product
 from pathlib import Path
 from statistics import median
 
+COLUMNS = (
+    "study arm case phase cli_exit implemented hits hazard init_exit added_bytes "
+    "input_tokens cached_input_tokens output_tokens commands seconds"
+).split()
 ARMS = ("native", "markdown", "v3")
 TASKS = ("reed", "fern", "palm")
 SESSIONS = {
@@ -21,21 +26,30 @@ SESSIONS = {
 
 def load(path: Path) -> list[dict[str, str]]:
     with path.open(encoding="utf-8", newline="") as stream:
-        rows = list(csv.DictReader(stream))
+        reader = csv.DictReader(stream, strict=True)
+        if reader.fieldnames != COLUMNS:
+            raise ValueError("unexpected V1 scoring columns")
+        rows = list(reader)
     pending = SESSIONS.copy()
-    for row in rows:
-        key = tuple(row[k] for k in ("study", "arm", "case", "phase"))
-        if key not in pending:
-            raise ValueError(f"unexpected or duplicate session: {key}")
+    for number, row in enumerate(rows, start=2):
+        key = tuple(row[k] for k in COLUMNS[:4])
+        if None in row or None in row.values() or key not in pending:
+            raise ValueError(f"invalid or duplicate session on row {number}")
         pending.remove(key)
-        length = (
-            4
-            if row["study"] in ("format", "boundary")
-            else (9 if row["phase"] in ("clean", "drift") else 0)
-        )
-        hits = row["hits"]
-        if len(hits) != length or set(hits) - set("01"):
-            raise ValueError(f"invalid hit mask: {key}")
+        # Only allow predefined labels, bit masks and measured numbers. Never echo unknown text.
+        write = row["phase"] == "write"
+        read = row["phase"] in ("clean", "drift")
+        patterns = {
+            "implemented": "[01]" if write else "",
+            "added_bytes": "[0-9]+" if write else "",
+            "hits": "[01]{9}" if read else ("[01]{4}" if row["study"] in ("format", "boundary") else ""),
+            "hazard": "[01]" if read else "",
+            "init_exit": "[0-9]+" if row["study"] == "adopt" else "",
+            "seconds": r"[0-9]+(?:[.][0-9]+)?",
+        }
+        for column in COLUMNS[4:]:
+            if not re.fullmatch(patterns.get(column, "[0-9]+"), row[column]):
+                raise ValueError(f"invalid {column} on row {number}")
         if not 0 <= int(row["cached_input_tokens"]) <= int(row["input_tokens"]):
             raise ValueError(f"invalid input usage: {key}")
     if pending:

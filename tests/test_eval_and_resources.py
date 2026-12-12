@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import io
 import json
 import sys
@@ -68,3 +69,20 @@ class EvalTests(unittest.TestCase):
                 path.write_text("\n".join(changed), encoding="utf-8")
                 with self.assertRaises(ValueError):
                     summarize.load(path)
+
+    def test_historical_sheet_rejects_free_text_and_extra_columns(self):
+        source = ROOT / "evaluation" / "results" / "v1" / "sessions.csv"
+        rows = summarize.load(source)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sessions.csv"
+            for field in ("init_exit", "notes", "seconds", "hazard"):
+                with self.subTest(field=field):
+                    with path.open("w", encoding="utf-8", newline="") as stream:
+                        columns = list(rows[0])
+                        if field not in columns:
+                            columns.append(field)
+                        writer = csv.DictWriter(stream, fieldnames=columns)
+                        writer.writeheader()
+                        writer.writerows([{**rows[0], field: "unexpected text"}, *rows[1:]])
+                    with self.assertRaises(ValueError):
+                        summarize.load(path)
