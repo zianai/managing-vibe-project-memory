@@ -24,11 +24,25 @@ validation from reading alone.
 
 ## Recover Current Work
 
-Read the project's root `AGENTS.md`, `project/state.yaml`, and the task named by
-`active_task`. Follow only its `context_refs` and `decision_refs`; read
-`handoff_ref` only when `handoff_current: true`. Inspect relevant Git state,
-code, and tests before editing. `active_task` is a recovery focus; multiple
-tasks can coexist.
+Identify the target checkout root. Resolve project records and cite paths
+relative to that root. From its parent, if the checkout is `project/`, read
+`project/project/state.yaml` and cite `project/state.yaml`. Use actual reference
+values, never example filenames or placeholders. Keep project references
+inside the resolved root without following symlinks below it.
+
+Read the root `AGENTS.md`, `project/state.yaml`, then the explicitly requested
+task or, by default, the one named by `active_task`. Multiple tasks can coexist.
+If the requested task is missing, report it instead of switching tasks.
+Follow its `context_refs` and `decision_refs`. Read `handoff_ref` only when
+`handoff_current: true`. Inspect relevant Git state, code and tests before editing.
+
+For decisions that affect the next step, check the original sources, scope
+and explicit replacements. If a required source is missing, name the gap.
+If applicable authorities disagree, cite both. Pause affected work in either
+case until resolved. Recheck after a ruling. Compare the effective choice
+with the actual implementation. If it lags, describe the change needed
+within scope. If it matches, verify the current subject. Neither a decision
+nor a passing check proves user acceptance.
 
 Internal subagents need only their delegated goal, boundary, acceptance,
 relevant paths, and hazards. Their coordinator integrates durable memory.
