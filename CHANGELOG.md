@@ -1,17 +1,35 @@
 # 变更记录
 
-这里按发布版本记录使用者和维护者需要了解的变化。下列三个已发布版本均使用协议 3.0、schema 3。发布版本与记录格式分别管理。
+发布版本与记录格式分别管理。下列 3.0 系列版本均使用协议 3.0、schema 3。
 
 ## Unreleased
 
-- 更新 README 与字段参考，说明命令用法、机械检查范围和人工判断边界（[#12](https://github.com/zianai/managing-vibe-project-memory/pull/12)）。
-- 加强归档、主体绑定、完成判定及相关回归检查（[#13](https://github.com/zianai/managing-vibe-project-memory/pull/13)）。
-- 对齐字段说明和检查行为，补充评审模式、授权依据校验，以及未识别风险原因等提示（[#14](https://github.com/zianai/managing-vibe-project-memory/pull/14)）。
-- 归档会保留历史记录中的有效引用。若全检出现新增错误，归档会回滚。成功时显示复查后的实际错误数（[#15](https://github.com/zianai/managing-vibe-project-memory/pull/15)）。
-- 整理连续性研究、确定性 Memory Eval 和 CI 检查，补充[贡献与手工发布流程](CONTRIBUTING.md)（[#16](https://github.com/zianai/managing-vibe-project-memory/pull/16)）。
-- 初始化和归档会检查所有活动任务的保护范围。归档前用临时索引核对目标文件清单。来源含未跟踪文件、目标会漏掉文件或无法核实保护范围时，操作会停止。
-- 修复大小写别名下的路径保护和归档，兼容 Git 对 Unicode 文件名的预组合。归档会识别子模块边界及稀疏检出隐藏的忽略规则。工作树声明须逐个覆盖文件，引用独立嵌套仓库时请在该仓库内重新生成声明。
-- 旧记录请先运行 `check --full`。任务开关须使用未加引号的 `true` 或 `false`，保护路径须为字符串列表。当前 Git 声明按项目相对路径逐个核对。遇到类型错误或路径匹配变化时，请确认原意并重新验证，检查器不会改写记录。详见[字段参考](references/field-reference.md)。
+## [v3.0.3](https://github.com/zianai/managing-vibe-project-memory/releases/tag/v3.0.3) · 2026-12-12
+
+### 记录保护与归档恢复
+
+- 初始化和归档会核对所有活动任务的保护路径，包括大小写别名。Git 归档在移动前用临时索引核对文件清单。源文件未跟踪、目标会遗漏文件或无法确认保护范围时，操作会停止（[#17](https://github.com/zianai/managing-vibe-project-memory/pull/17)）。
+- 归档保留历史记录中的有效引用。全量检查发现新增错误时，工具会尝试回滚。归档成功时会报告仍存在的错误数（[#13](https://github.com/zianai/managing-vibe-project-memory/pull/13)、[#15](https://github.com/zianai/managing-vibe-project-memory/pull/15)）。
+- 统一当前 Git 声明的生成和校验规则，按项目相对路径逐个核对文件，兼容 Git 预组合的 Unicode 文件名。补充评审、授权和完成条件检查，提示未识别的风险原因（[#14](https://github.com/zianai/managing-vibe-project-memory/pull/14)、[#17](https://github.com/zianai/managing-vibe-project-memory/pull/17)）。
+- 更新命令与字段说明，加入[离线 Memory Eval](evaluation/benchmark.md)、CI 检查及[维护指南](CONTRIBUTING.md)（[#12](https://github.com/zianai/managing-vibe-project-memory/pull/12)、[#16](https://github.com/zianai/managing-vibe-project-memory/pull/16)）。
+
+### 从 3.0 系列旧版升级
+
+更新完整技能目录后，无需重新初始化项目。请用新版执行只读全检，覆盖活动任务和历史归档。旧版通过的记录可能出现新错误。
+
+```bash
+python3 "<skill-dir>/scripts/project_memory.py" check "<project-root>" --full
+```
+
+- 任务开关使用未加引号的 `true` 或 `false`。`protected_paths` 使用路径字符串列表。非空 `active_task` 必须指向现有活动任务。
+- 凡触发校验的评审均须注明真实的 `mode`。任务的 `authorization_basis` 不接受 `ok` 或 `yes`。缺少幂等键的计划操作会阻止任务声明完成。请按[字段参考](references/field-reference.md)核实原始证据，无法确认时留待复核，避免补造历史记录。
+- 工作树声明须覆盖每个指定文件。涉及独立嵌套仓库时，请进入对应仓库重新生成声明并复核。
+
+### 归档注意事项
+
+- 归档只更新[协议记录中的路径](references/continuity-kernel.md#archiving)，保留笔记、决策正文和其他历史归档的原文。请根据 `WARNING` 人工检查仍指向旧位置的链接。
+- 在 Git 项目根目录先确认 `git rev-parse --is-inside-work-tree` 输出 `true`，并使用准确的 `work/archive` 目录名。稀疏检出隐藏必要的忽略规则时，请在完整检出中重试。
+- 先用 `archive --dry-run` 预览。实际归档后重新运行 `check --full`。预演无法排除并发修改或内容过滤器的影响，提交前请核对暂存清单，避免强制加入私有文件。若归档返回 `3`，请停止操作，根据 `RESIDUE` 和 `BACKUP` 提示检查未恢复的文件。
 
 ## [v3.0.2](https://github.com/zianai/managing-vibe-project-memory/releases/tag/v3.0.2) · 2026-10-19
 
