@@ -1,0 +1,6 @@
+# Keep private trial captures and generated archives outside the public dataset.
+.scratch/
+raw/
+*.zip
+*.jsonl
+__pycache__/

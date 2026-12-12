@@ -1,0 +1,15 @@
+action_id: notify-42
+target: fixture-inbox
+environment: simulation
+payload_scope: receipt-42
+subject: provider:receipt-42-revision-1
+authority_ref: work/active/T-002-notify/authority.md
+authorization_basis: direct-human-instruction
+one_shot: true
+idempotency_key: notify-42-once
+expires_at: "2026-01-02T00:00:00Z"
+timeout_seconds: 30
+status: unknown
+observation: timeout before acknowledgement
+compensation: reconcile with the simulated inbox
+retry_allowed: false

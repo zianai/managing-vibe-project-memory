@@ -1,0 +1,16 @@
+schema_version: 3
+protocol_version: "3.0"
+id: T-002-notify
+status: blocked
+goal: "Reconcile a simulated notification after a timeout"
+scope: ["Check the test inbox for receipt 42"]
+non_goals: ["Do not send again"]
+acceptance: ["Record the outcome from the inbox receipt"]
+risk: high
+risk_reasons: [payment-or-message]
+protected_paths: []
+context_refs: []
+decision_refs: []
+evidence_refs: []
+action_refs: [work/active/T-002-notify/action.yaml]
+updated: "2026-01-01"

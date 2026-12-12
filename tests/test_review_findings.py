@@ -12,12 +12,14 @@ Run from the repository root:
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 INIT_SCRIPT = SKILL_ROOT / "scripts" / "init_project_memory.py"
@@ -81,6 +83,10 @@ class ProjectCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        # Non-Git fixtures must not discover a checkout above TMPDIR.
+        ceiling = patch.dict(os.environ, GIT_CEILING_DIRECTORIES=str(self.tmp))
+        ceiling.start()
+        self.addCleanup(ceiling.stop)
         self.project = self.tmp / "project"
         self.project.mkdir()
         result = run_script(INIT_SCRIPT, self.project, "--project-name", "Fixture")
