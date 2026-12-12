@@ -4,7 +4,7 @@
 
 **先保留可独立验证的交接能力，优先处理记录保护与声明一致性，再试验更短的接入路径。** 在这一组小型任务中，原生开发、轻量 Markdown 和完整 V3 都能恢复关键约束。V3 的接手成本更高，另有能在模型缺席时运行的检查。当前证据不足以决定换格式或重写协议。
 
-[v3.1 跨工具交接与按需读取](benchmark.md#routing) · [v3.1 只读交接小样本](benchmark.md#recovery-pilot) · [V1 评测方法与复核步骤](benchmark.md) · [52 次会话的脱敏逐项结果](results/v1/sessions.csv) · [维护流程](../CONTRIBUTING.md)
+[v3.1 交付可靠性](benchmark.md#delivery) · [v3.1 跨工具交接与按需读取](benchmark.md#routing) · [v3.1 只读交接小样本](benchmark.md#recovery-pilot) · [V1 评测方法与复核步骤](benchmark.md) · [52 次会话的脱敏逐项结果](results/v1/sessions.csv) · [维护流程](../CONTRIBUTING.md)
 
 ## 需要保存的最少信息
 
