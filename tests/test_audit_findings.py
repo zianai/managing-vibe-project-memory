@@ -138,6 +138,9 @@ class ArchiveGitOwnershipTest(AuditArchiveCase):
     def setUp(self) -> None:
         super().setUp()
         self.git_init()
+        # A background maintenance.lock from the fixture commit can disappear
+        # mid-snapshot. Keep the byte-for-byte index and object checks intact.
+        self.git("config", "maintenance.auto", "false")
 
     def assertArchiveRefusedWithoutWrites(self, fragment: str) -> None:
         # Include the real index, object database and any previously staged user edits.
@@ -222,13 +225,39 @@ class ArchiveGitOwnershipTest(AuditArchiveCase):
         self.commit("ignore the decision at its new path")
         self.assertArchiveRefusedWithoutWrites("cannot stage")
 
-    def test_refuses_destination_below_a_gitlink(self) -> None:
+    def assertGitlinkBlocksArchive(self, indexed_path: str) -> None:
         self.finished_task_with_records()
         head = self.commit("base")
-        (self.project / "work/archive").mkdir()
-        self.git("update-index", "--add", "--cacheinfo", "160000", head, "work/archive")
+        parent = self.project / "work/archive"
+        parent.mkdir()
+        indexed = self.project / indexed_path
+        if not indexed.exists() or not indexed.samefile(parent):
+            self.skipTest("requires a case-insensitive filesystem")
+        self.git("update-index", "--add", "--cacheinfo", "160000", head, indexed_path)
         self.git("commit", "-qm", "archive parent is a gitlink")
         self.assertArchiveRefusedWithoutWrites("cannot stage")
+
+    def test_refuses_destination_below_a_gitlink(self) -> None:
+        self.assertGitlinkBlocksArchive("work/archive")
+
+    def test_refuses_destination_below_a_case_alias_of_a_gitlink(self) -> None:
+        self.assertGitlinkBlocksArchive("work/ARCHIVE")
+
+    def test_refuses_destination_in_a_nested_repository_with_a_gitfile(self) -> None:
+        self.finished_task_with_records()
+        self.commit("base")
+        metadata = self.tmp / "metadata"
+        self.git("init", "-q", "--separate-git-dir", str(metadata), "work/archive")
+        (self.project / "work/archive/OLD.md").write_text("inner repository\n", encoding="utf-8")
+        self.git("-C", "work/archive", "add", "OLD.md")
+        self.git(
+            "-C", "work/archive", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "inner record",
+        )
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=normal"), "?? work/archive/")
+        before = (metadata / "index").read_bytes()
+        self.assertArchiveRefusedWithoutWrites("cannot stage")
+        self.assertEqual((metadata / "index").read_bytes(), before)
 
     def test_guard_archive_accepts_a_case_alias_of_the_project_root(self) -> None:
         alias = self.project.with_name(self.project.name.upper())
@@ -275,12 +304,15 @@ class ArchiveGitOwnershipTest(AuditArchiveCase):
         self.assertNotIn("project/other-person.txt", staged)
         self.assertIn("project/state.yaml", staged)
         self.assertIn(f"{ARCHIVED_TASK}/task.yaml", staged)
+        self.assertIn(f"{ARCHIVED_TASK}/decisions.md", staged)
         self.assertIn(f"{ACTIVE_TASK}/task.yaml", staged)  # the deletion
         self.git("commit", "-qm", "archive")
         self.assertEqual(self.git("status", "--porcelain"), "M project/other-person.txt")
         self.assertPasses(self.check("--full"))
         clone = self.tmp / "fresh"
         self.git("clone", "--quiet", "--no-local", ".", str(clone))
+        self.assertTrue((clone / ARCHIVED_TASK / "task.yaml").is_file())
+        self.assertTrue((clone / ARCHIVED_TASK / "decisions.md").is_file())
         self.assertEqual(tree_snapshot(clone / ARCHIVED_TASK), tree_snapshot(self.project / ARCHIVED_TASK))
         self.assertPasses(project_memory("check", clone, "--full"))
 

@@ -260,6 +260,35 @@ class ArchivedClaimsTest(ProjectCase):
         self.commit("a later task edits app.py")
         self.assertPasses(self.check("--full"))
 
+    def test_case_alias_in_an_active_reference_cannot_rewrite_an_archived_review(self) -> None:
+        old = "T-002-other"
+        archived = f"work/archive/{old}"
+        alias = f"work/ARCHIVE/{old}"
+        folder = self.project / alias
+        folder.mkdir(parents=True)
+        if not (self.project / archived).exists():
+            self.skipTest("requires a case-insensitive filesystem")
+        (self.task_dir / "decisions.md").write_text("First decision\n", encoding="utf-8")
+        sha = self.commit("subject before archive")
+        history = folder / "review.md"
+        original = review_record(
+            sha=sha, subject_paths=[f"{ACTIVE_TASK}/decisions.md"], mode="fresh_context", action_refs=[]
+        ).replace(f"{ACTIVE_TASK}/task.yaml", f"{archived}/task.yaml")
+        history.write_text(original, encoding="utf-8")
+        (folder / "task.yaml").write_text(
+            render_task(id=old, status="done", review_ref=f"{archived}/review.md", review_current="true"),
+            encoding="utf-8",
+        )
+        self.write_task(render_task(status="done", review_ref=f"{alias}/review.md", review_current="false"))
+        self.commit("refer to historical review through an alias")
+        self.assertPasses(self.check("--full"))
+        for flags in (("--dry-run",), ()):
+            result = run_script(SKILL_ROOT / "scripts/project_memory.py", "archive", self.project, TASK_ID, *flags)
+            self.assertPasses(result)
+            self.assertNotIn(f"REWRITE {alias}/review.md", result.stdout)
+            self.assertEqual(history.read_bytes(), original.encode())
+        self.assertPasses(self.check("--full"))
+
     def test_archived_high_impact_task_survives_archiving(self) -> None:
         (self.project / "deploy").mkdir()
         payload = self.project / "deploy" / "payload.txt"

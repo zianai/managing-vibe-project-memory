@@ -229,6 +229,8 @@ or null, so its output always reads back unchanged.
 
 For current Git and worktree claims, path names are literal and relative to
 the project root, including when that root is a subdirectory of a repository.
+Keep the generator's quoting. Spaces inside a quoted subject path are part
+of the filename, including leading and trailing spaces.
 An index entry marked assume-unchanged or skip-worktree can hide changes.
 Each existing file in a worktree claim must be visible to the same Git
 repository as tracked or untracked. A staged deletion can still be verified

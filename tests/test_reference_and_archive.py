@@ -205,6 +205,44 @@ class SubjectCommandTest(ProjectCase):
         self.assertFailsWith(stale, "stale")
         self.assertIn("project_memory.py subject", stale.stdout)
 
+    def test_quoted_subject_paths_preserve_a_leading_space(self) -> None:
+        (self.project / "src.txt").write_text("other", encoding="utf-8")
+        spaced = self.project / " src.txt"
+        spaced.write_text("before", encoding="utf-8")
+        self.commit("distinct file names")
+        reviews = {}
+        for kind in ("git", "worktree", "sha256"):
+            result = self.subject(kind, spaced.name)
+            self.assertPasses(result)
+            self.assertIn('" src.txt"', result.stdout)
+            reviews[kind] = result.stdout
+        reviews["patch"] = reviews["worktree"].replace("worktree:", "patch:")
+        for kind, lines in reviews.items():
+            with self.subTest(kind=kind, changed=False):
+                self.write_current_review(lines)
+                self.assertPasses(self.check("--full"))
+        spaced.write_text("changed", encoding="utf-8")
+        for kind, lines in reviews.items():
+            with self.subTest(kind=kind, changed=True):
+                self.write_current_review(lines)
+                self.assertFailsWith(self.check("--full"), "stale")
+
+    def test_worktree_covers_deleted_decomposed_names_before_and_after_staging(self) -> None:
+        nfd = self.project / "cafe\u0301.md"
+        nfd.write_text("before", encoding="utf-8")
+        if (self.project / "caf\u00e9.md").exists():
+            self.git("config", "core.precomposeunicode", "true")
+        self.commit("decomposed file name")
+        nfd.unlink()
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                if staged:
+                    self.git("add", "-u", "--", nfd.name)
+                result = self.subject("worktree", nfd.name)
+                self.assertPasses(result)
+                self.write_current_review(result.stdout)
+                self.assertPasses(self.check("--full"))
+
     def test_worktree_covers_untracked_files_and_both_kinds_of_deletion(self) -> None:
         (self.project / "src/app.py").unlink()
         self.git("rm", "deploy/payload.txt")

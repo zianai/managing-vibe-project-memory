@@ -682,10 +682,13 @@ def v3_project_relative_path(
     *,
     require_exists: bool = True,
     require_file: bool = True,
+    literal: bool = False,
 ) -> Path | None:
     """Resolve one v3 repository reference without following an authority symlink."""
-    value = str(raw_value or "").strip()
-    if not value:
+    value = str(raw_value or "")
+    if not literal:
+        value = value.strip()
+    if not value.strip():
         errors.append(f"{label}: reference must not be empty")
         return None
     if EXTERNAL_URI_RE.match(value):
@@ -802,10 +805,12 @@ def v3_git_ignored(project_root: Path, subject_paths: list[str]) -> list[str] | 
     )
 
 
-def v3_git_regular_file(project_root: Path, commit: str, path: str) -> bool:
-    """Match a regular file in the named tree, relative to this project even in a monorepo."""
+def v3_git_file_name(project_root: Path, commit: str, path: str) -> str | None:
+    """Return Git's spelling of a regular file, relative to this project even in a monorepo."""
     entry = run_git(project_root, "--literal-pathspecs", "ls-tree", "-z", commit, "--", path)
-    return entry.returncode == 0 and entry.stdout.startswith((b"100644 blob ", b"100755 blob "))
+    if entry.returncode or not entry.stdout.startswith((b"100644 blob ", b"100755 blob ")):
+        return None
+    return os.fsdecode(entry.stdout.partition(b"\t")[2].removesuffix(b"\0"))
 
 
 def v3_visible_git_paths(project_root: Path, paths: list[str]) -> set[str] | None:
@@ -839,7 +844,7 @@ def v3_git_scope_error(project_root: Path, commit: str, paths: list[str]) -> str
     """Use the same coverage and freshness rules when printing and checking a current claim."""
     for path in paths:
         target = project_root / path
-        if not v3_git_regular_file(project_root, commit, path):
+        if not v3_git_file_name(project_root, commit, path):
             if not target.exists():
                 return f"subject path never identifies a regular file in the worktree or named commit: {path}"
             return f"subject path is not a regular file in the named commit: {path}"
@@ -895,12 +900,18 @@ def v3_worktree_digest(project_root: Path, subject_paths: list[str]) -> str | No
         return None
     others = sorted(name for name in untracked.stdout.split(b"\0") if name)
     # Git can silently omit a nested repository or an incorrectly cased path.
+    # For deletions use Git's HEAD spelling, since samefile is no longer possible.
     # A staged deletion has left the index but is still covered by the HEAD diff.
     visible = tracked | {os.fsdecode(name) for name in others}
     expected = set(subject_paths)
     for name in expected - visible:
-        if not (project_root / name).exists() and v3_git_regular_file(project_root, head, name):
+        if not (project_root / name).exists():
+            committed = v3_git_file_name(project_root, head, name)
+            if not committed:
+                return None
             expected.remove(name)
+            if committed in tracked:
+                expected.add(committed)
     if not v3_git_paths_match(project_root, expected, visible):
         return None
     for raw_name in others:
@@ -944,7 +955,7 @@ def v3_validate_subject(
             errors.append(
                 f"{label}:subject_paths[{index}]: {path!r} is not a path string; quote it, for example [\"001\"]"
             )
-    paths = [path.strip() for path in (subject_paths or []) if isinstance(path, str) and path.strip()]
+    paths = [path for path in (subject_paths or []) if isinstance(path, str)]
     path_targets: list[tuple[str, Path]] = []
     for index, path in enumerate(paths):
         target = v3_project_relative_path(
@@ -954,6 +965,7 @@ def v3_validate_subject(
             errors,
             require_exists=False,
             require_file=False,
+            literal=True,
         )
         if target is not None:
             path_targets.append((target.relative_to(project_root).as_posix(), target))
@@ -1002,11 +1014,10 @@ def v3_validate_subject(
         names = [name for name, _ in path_targets]
         head = v3_git_head(project_root)
         for path, target in path_targets:
-            head_is_file = head is not None and v3_git_regular_file(project_root, head, path)
             current_is_file = target.is_file() and not target.is_symlink()
             if target.exists() and not current_is_file:
                 errors.append(f"{label}: subject path must be a regular file: {path}")
-            if not current_is_file and not head_is_file:
+            if not current_is_file and (head is None or not v3_git_file_name(project_root, head, path)):
                 errors.append(f"{label}: subject path never identifies a regular file in the worktree or HEAD: {path}")
         ignored = v3_git_ignored(project_root, names) if names else []
         if ignored is None:
@@ -1298,6 +1309,7 @@ def v3_validate_action_record(
             record.get("subject_ref"),
             f"{label}:subject_ref",
             errors,
+            literal=True,
         )
     if "subject" in record:
         v3_validate_subject(
@@ -1625,6 +1637,7 @@ def v3_validate_task(
                     handoff_subject_ref = v3_project_relative_path(
                         project_root, handoff_record.get("subject_ref"),
                         f"{relative}/task.yaml:handoff_ref:subject_ref", errors,
+                        literal=True,
                     )
                 v3_validate_subject(
                     project_root, handoff_record.get("subject"),
@@ -1671,6 +1684,7 @@ def v3_validate_task(
                     review_subject_ref = v3_project_relative_path(
                         project_root, review_record.get("subject_ref"),
                         f"{relative}/task.yaml:review_ref:subject_ref", errors,
+                        literal=True,
                     )
                 v3_validate_subject(
                     project_root, review_record.get("subject"),
@@ -1934,14 +1948,14 @@ def v3_validate_task(
         required_review_paths = set(task_action_refs)
         for _, record in action_records:
             if record.get("subject_ref"):
-                required_review_paths.add(str(record.get("subject_ref")).strip())
+                required_review_paths.add(str(record.get("subject_ref")))
             required_review_paths.update(
-                str(value).strip()
+                str(value)
                 for value in as_list(record.get("subject_paths"))
                 if str(value).strip()
             )
         review_subject_paths = {
-            str(value).strip()
+            str(value)
             for value in as_list(review_record.get("subject_paths"))
             if str(value).strip()
         }
@@ -1961,12 +1975,12 @@ def v3_validate_task(
                     f"{relative}/task.yaml: high-impact action review requires a scoped git/worktree review subject"
                 )
 
-    overlap_paths = [str(value).strip() for value in as_list(task.get("parallel_overlap_paths")) if str(value).strip()]
+    overlap_paths = [str(value) for value in as_list(task.get("parallel_overlap_paths")) if str(value).strip()]
     for index, value in enumerate(overlap_paths):
         v3_project_relative_path(
             project_root, value,
             f"{relative}/task.yaml:parallel_overlap_paths[{index}]", errors,
-            require_exists=False, require_file=False,
+            require_exists=False, require_file=False, literal=True,
         )
     integration_status = str(task.get("integration_status") or "").strip().lower()
     if integration_status in {"resolved", "merged"}:
@@ -1983,7 +1997,7 @@ def v3_validate_task(
             )
         if not merge_paths:
             errors.append(f"{relative}/task.yaml: resolved integration subject requires combined source subject_paths")
-        missing_overlap_paths = sorted(set(overlap_paths) - {str(value).strip() for value in merge_paths})
+        missing_overlap_paths = sorted(set(overlap_paths) - {str(value) for value in merge_paths})
         if missing_overlap_paths:
             errors.append(
                 f"{relative}/task.yaml: resolved integration subject_paths must cover every parallel_overlap_path: {', '.join(missing_overlap_paths)}"

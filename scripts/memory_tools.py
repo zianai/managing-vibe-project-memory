@@ -33,10 +33,10 @@ from check_project_memory import (
     first_symlink_component,
     run_git,
     sha256,
+    v3_git_file_name,
     v3_git_head,
     v3_git_ignored,
     v3_git_paths_match,
-    v3_git_regular_file,
     v3_git_scope_error,
     v3_git_status,
     v3_project_relative_path,
@@ -116,6 +116,8 @@ def require_git_repository(project_root: Path) -> str:
 def subject_lines(project_root: Path, kind: str, raw_paths: list[str]) -> list[str]:
     paths = [contained_path(project_root, raw) for raw in raw_paths]
     for path, _ in paths:
+        if not path.strip():
+            raise Refusal("a subject path cannot be blank")
         if "#" in path:
             # The checker reads `#` in a reference as the start of a fragment.
             raise Refusal(f"path contains '#', which the checker reads as a #fragment: {path}; rename the file to bind it")
@@ -135,7 +137,7 @@ def subject_lines(project_root: Path, kind: str, raw_paths: list[str]) -> list[s
     for path, target in paths:
         if target.exists() and not target.is_file():
             raise Refusal(f"not a regular file: {path}")
-        if not target.exists() and not v3_git_regular_file(project_root, head, path):
+        if not target.exists() and not v3_git_file_name(project_root, head, path):
             raise Refusal(f"not a file in the worktree or HEAD: {path}")
     names = [path for path, _ in paths]
     ignored = v3_git_ignored(project_root, names)
@@ -336,8 +338,21 @@ def check_archive_destinations(plan: ArchivePlan, moved_files: list[Path]) -> No
     target = prefix / relative
     # An empty simulation index cannot see gitlink ancestors or skip-worktree
     # ignore rules. Check the real index before relying on the simulated one.
-    parent_check = run_git(plan.project_root, "check-ignore", "--", relative.as_posix())
-    if parent_check.returncode not in (0, 1):
+    parent = plan.destination.parent
+    if parent.exists():
+        owner = run_git(parent, "rev-parse", "--show-toplevel")
+        if owner.returncode or not root.samefile(os.fsdecode(owner.stdout.removesuffix(b"\n"))):
+            raise Refusal(f"git cannot stage {target}; the archive directory belongs to a different repository")
+    # Inspect the archive directory itself, not all its contents. A gitlink can
+    # be recorded with a different case even when the directory is empty.
+    archive = relative.parent.as_posix()
+    entries = run_git(
+        plan.project_root, "ls-files", "-z", "--", f":(icase,literal){archive}", f":(icase,glob,exclude){archive}/**"
+    )
+    if entries.returncode or any(
+        v3_protection_covers(plan.project_root, Path(os.fsdecode(name)), relative.parent)
+        for name in entries.stdout.split(b"\0") if name
+    ):
         raise Refusal(f"git cannot stage {target}; check for a submodule at the destination")
     ignores = [parent / ".gitignore" for parent in target.parents]
     missing = [path.as_posix() for path in ignores if not (root / path).exists()]
@@ -520,13 +535,13 @@ def claim_bindings(project_root: Path, view: TaskView) -> list[tuple[str, str, P
     def add(label: str, subject: Any, subject_ref: Any, subject_paths: Any) -> None:
         value = str(subject or "").strip().lower()
         if value.startswith("sha256:"):
-            path = resolve_ref(project_root, subject_ref)
+            path = v3_project_relative_path(project_root, subject_ref, "subject_ref", [], literal=True)
             if path is not None:
                 bindings.append((label, "bytes", path))
         elif value.startswith(("git:", "worktree:", "patch:")) or GIT_COMMIT_RE.fullmatch(value):
             for item in as_list(subject_paths):
                 if isinstance(item, str) and item.strip():
-                    bindings.append((label, "content", project_root / item.strip()))
+                    bindings.append((label, "content", project_root / item))
 
     for label, front in view.claims:
         add(label, front.get("subject"), front.get("subject_ref"), front.get("subject_paths"))
@@ -646,7 +661,7 @@ def plan_archive(project_root: Path, task_id: str) -> ArchivePlan:
     plan.clears_focus = str(state.get("active_task") or "").strip() == task_id
     rewrites: dict[Path, Rewrite] = {}
     for path in dict.fromkeys(candidates):
-        if path.is_relative_to(archive_root):
+        if v3_protection_covers(project_root, archive_root.relative_to(project_root), path.relative_to(project_root)):
             continue  # archived history is never edited
         label = relative(path)
         try:
