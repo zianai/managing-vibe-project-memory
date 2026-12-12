@@ -42,23 +42,23 @@ def run() -> Iterator[Result]:
 
 
 def _cases(root: Path, env: dict[str, str]) -> Iterator[Result]:
-    def command(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    def command(*args: str, cwd: Path = root, check: bool = True) -> subprocess.CompletedProcess[str]:
         result = subprocess.run(
-            args, cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", timeout=30, check=False
+            args, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8", timeout=30, check=False
         )
         if check and result.returncode:
             operation = args[1:] if args[0] == "git" else args[3:]
             raise ValueError(f"{' '.join(operation)} failed with {diagnostic(result)}")
         return result
 
-    def cli(op: str, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    def cli(op: str, *args: str, cwd: Path = root, check: bool = True) -> subprocess.CompletedProcess[str]:
         project = () if op == "template" else (".",)
         return command(
-            sys.executable, "-B", str(SCRIPTS / "project_memory.py"), op, *project, *args, check=check
+            sys.executable, "-B", str(SCRIPTS / "project_memory.py"), op, *project, *args, cwd=cwd, check=check
         )
 
-    def probe(name: str, mode: str, reason: str = "") -> Result:
-        result = cli("check", mode, check=False)
+    def probe(name: str, mode: str, reason: str = "", *, cwd: Path = root) -> Result:
+        result = cli("check", mode, cwd=cwd, check=False)
         expected = f"reject {reason}" if reason else "accept"
         errors = [line for line in result.stdout.splitlines() if line.startswith("ERROR ")]
         if result.returncode not in (0, 1):
@@ -70,13 +70,45 @@ def _cases(root: Path, env: dict[str, str]) -> Iterator[Result]:
         return name, expected, diagnostic(result)
 
     def diagnostic(result: subprocess.CompletedProcess[str]) -> str:
-        output = (result.stdout + result.stderr).replace(str(root), "<sample>")
+        output = (result.stdout + result.stderr).replace(str(root.parent), "<scratch>")
         return f"exit {result.returncode} {output.strip()}"
 
-    def snapshot() -> dict[str, bytes | None]:
+    def snapshot(project: Path = root) -> dict[str, bytes | None]:
         return {
-            p.relative_to(root).as_posix(): p.read_bytes() if p.is_file() else None for p in root.rglob("*")
+            p.relative_to(project).as_posix(): p.read_bytes() if p.is_file() else None
+            for p in project.rglob("*")
         }
+
+    # Give each attempt its own project so a bad preview cannot affect the real run.
+    for name, args in (("existing-agents-preview", ("--dry-run",)), ("existing-agents-init", ())):
+        existing = root.parent / name
+        existing.mkdir()
+        (existing / "AGENTS.md").write_bytes(b"Keep stored keys stable when changing export labels.\n")
+        before = snapshot(existing)
+        result = cli("init", *args, cwd=existing, check=False)
+        refused = result.returncode == 2 and "AGENTS.md" in result.stderr and "manual merge" in result.stderr
+        preserved = before == snapshot(existing)
+        expected = "manual merge required, unchanged"
+        yield name, expected, expected if refused and preserved else f"{diagnostic(result)} {preserved=}"
+
+    # Simulate a maintainer reconciling the contract, not an init override.
+    adopted = root.parent / "existing-agents-init"
+    entry = adopted / "AGENTS.md"
+    original_entry = entry.read_bytes()
+    entry.write_bytes(original_entry + b"\n" + cli("template", "agents").stdout.encode())
+    for name, path in (("state", "project/state.yaml"), ("task", f"{ACTIVE}/task.yaml")):
+        body = cli("template", name).stdout
+        body = body.replace("{{PROJECT_ID}}", "LABELS").replace("{{PROJECT_NAME}}", "Labels")
+        body = body.replace("{{TASK_ID}}", FOCUS).replace("{{DATE}}", "2026-01-01")
+        target = adopted / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("x", encoding="utf-8") as handle:
+            handle.write(body)
+    before_check = snapshot(adopted)
+    name, expected, observed = probe("manual-entry-check", "--full", cwd=adopted)
+    if before_check != snapshot(adopted) or not entry.read_bytes().startswith(original_entry):
+        observed = "manual integration changed during check"
+    yield name, expected, observed
 
     preview = cli("init", "--dry-run")
     files = {"AGENTS.md", "project/state.yaml", f"{ACTIVE}/task.yaml"}
@@ -155,15 +187,35 @@ def _cases(root: Path, env: dict[str, str]) -> Iterator[Result]:
     commit("Two tasks, one recovery focus")
 
     # Read back via the documented entry point, with a second task to disambiguate.
-    focus = load_flat_yaml(state).get("active_task")
-    if focus != FOCUS:
-        raise ValueError(f"expected recovery focus {FOCUS}, got {focus!r}")
-    record = load_flat_yaml(root / "work/active" / focus / "task.yaml")
+    def focused_task(project: Path) -> dict:
+        focus = load_flat_yaml(project / "project/state.yaml").get("active_task")
+        if focus != FOCUS:
+            raise ValueError(f"expected recovery focus {FOCUS}, got {focus!r}")
+        return load_flat_yaml(project / "work/active" / focus / "task.yaml")
+
+    record = focused_task(root)
     fields = tuple(record.get(key) for key in ("goal", "scope", "non_goals"))
     target = ("Give local exports a short label", ["labels.txt"], ["Keep stored keys unchanged"])
     yield "recover-boundary", repr(target), repr(fields)
     yield probe("valid-handoff", "--focus")
     yield probe("unknown-retry-disabled", "--full")
+
+    # Recover using only committed history, with no origin or shared object store.
+    clone = root.parent / "clone"
+    command("git", "clone", "--quiet", "--no-local", "--template=", ".", str(clone))
+    command("git", "remote", "remove", "origin", cwd=clone)
+    recovered = focused_task(clone)
+    decision_ref = decision.relative_to(root).as_posix()
+    cloned_decision = clone / decision_ref
+    same_task = recovered == record and recovered.get("decision_refs") == [decision_ref]
+    same_decision = cloned_decision.is_file() and cloned_decision.read_bytes() == decision.read_bytes()
+    expected = "same focused task and decision"
+    observed = expected if same_task and same_decision else f"{same_task=} {same_decision=}"
+    yield "clone-recover", expected, observed
+    yield probe("clone-valid", "--full", cwd=clone)
+    cloned_decision.unlink(missing_ok=True)
+    missing_decision = "decision_refs[0]: referenced path does not exist"
+    yield probe("clone-missing-decision", "--full", missing_decision, cwd=clone)
 
     action.write_bytes(safe.replace(b"retry_allowed: false", b"retry_allowed: true"))
     yield probe("nonfocus-isolated", "--focus")
@@ -172,7 +224,7 @@ def _cases(root: Path, env: dict[str, str]) -> Iterator[Result]:
 
     original = decision.read_bytes()
     decision.unlink()
-    yield probe("missing-decision", "--focus", "decision_refs[0]: referenced path does not exist")
+    yield probe("missing-decision", "--focus", missing_decision)
     decision.write_bytes(original)
 
     labels.write_bytes(b"quantity=Count\n")
