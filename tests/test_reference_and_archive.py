@@ -32,7 +32,6 @@ if str(TESTS_ROOT) not in sys.path:
 from test_review_findings import (  # noqa: E402
     ACTIVE_TASK,
     ARCHIVED_TASK,
-    CHECK_SCRIPT,
     HAS_GIT,
     SKILL_ROOT,
     TASK_ID,
@@ -112,6 +111,7 @@ class FieldReferenceTest(unittest.TestCase):
         checker = load_checker()
         fields = set(RECORD_GETTER_RE.findall(source))
         fields |= set(checker.V3_REQUIRED_STATE_KEYS) | set(checker.V3_REQUIRED_TASK_KEYS)
+        fields.update(checker.V3_TASK_BOOLEAN_FIELDS)
         optional_refs = re.search(r"optional_ref_fields = \((.*?)\)", source, re.S)
         if optional_refs:
             fields |= set(re.findall(r'"([a-z_]+)"', optional_refs.group(1)))
@@ -201,6 +201,61 @@ class SubjectCommandTest(ProjectCase):
         self.assertEqual(match.group(1), f"git:{self.base}")
         self.assertIn("subject_paths: [src/app.py]", result.stdout)
 
+    def write_git_review(self, sha: str, *paths: str) -> None:
+        record = review_record(sha=sha, subject_paths=list(paths), mode="fresh_context", action_refs=[])
+        (self.task_dir / "review.md").write_text(record, encoding="utf-8")
+        self.write_task(render_task(review_ref=f"{ACTIVE_TASK}/review.md", review_current="true"))
+
+    def test_current_git_claim_must_cover_every_file_in_the_commit(self) -> None:
+        (self.project / ".gitignore").write_text("local.txt\n", encoding="utf-8")
+        local = self.project / "local.txt"
+        self.write_git_review(self.base, "src/app.py", "local.txt")
+        for value in ("initial", "changed"):
+            with self.subTest(value=value):
+                local.write_text(value, encoding="utf-8")
+                assert_refused(self, self.subject("git", "src/app.py", "local.txt"), "sha256")
+                self.assertFailsWith(self.check("--full"), "local.txt")
+        # Even a newly tracked file needs a claim at a commit that includes it.
+        (self.project / ".gitignore").write_text("", encoding="utf-8")
+        self.git("add", "local.txt")
+        self.git("commit", "-qm", "track the local fixture")
+        self.assertFailsWith(self.check(), "git subject is stale")
+        self.write_git_review(self.git("rev-parse", "HEAD"), "src/app.py", "local.txt")
+        self.assertPasses(self.check())
+
+    def test_git_claim_uses_literal_paths_relative_to_a_nested_project(self) -> None:
+        root = self.project / "demo"
+        root.mkdir()
+        result = project_memory("init", root)
+        self.assertEqual(result.returncode, 0, output(result))
+        name = "file[1].txt"
+        (root / name).write_text("original", encoding="utf-8")
+        (root / "file1.txt").write_text("unrelated", encoding="utf-8")
+        sha = self.commit("nested project")
+        record = review_record(sha=sha, subject_paths=[f'"{name}"'], mode="fresh_context", action_refs=[])
+        (root / ACTIVE_TASK / "review.md").write_text(record, encoding="utf-8")
+        (root / ACTIVE_TASK / "task.yaml").write_text(
+            render_task(review_ref=f"{ACTIVE_TASK}/review.md", review_current="true"), encoding="utf-8"
+        )
+        (root / "file1.txt").write_text("unrelated change", encoding="utf-8")
+        self.assertPasses(project_memory("subject", root, "git", name))
+        self.assertPasses(project_memory("check", root))
+        (root / name).write_text("changed", encoding="utf-8")
+        self.assertEqual(project_memory("subject", root, "git", name).returncode, 1)
+        self.assertFailsWith(project_memory("check", root), "git subject is stale")
+
+    def test_current_git_subject_requires_observable_tracked_bytes(self) -> None:
+        self.write_git_review(self.base, "src/app.py")
+        self.git("update-index", "--assume-unchanged", "src/app.py")
+        (self.project / "src/app.py").write_text("changed", encoding="utf-8")
+        for kind in ("git", "worktree"):
+            self.assertNotEqual(self.subject(kind, "src/app.py").returncode, 0)
+        self.assertFailsWith(self.check(), "git subject is stale")
+
+    def test_git_subject_cannot_substitute_a_reference_fragment_for_a_file(self) -> None:
+        self.write_git_review(self.base, '"src/app.py#section"')
+        self.assertFailsWith(self.check(), "without #fragments")
+
     def test_git_subject_refuses_uncommitted_paths_and_suggests_worktree(self) -> None:
         (self.project / "src" / "app.py").write_text('print("dirty")\n', encoding="utf-8")
         result = self.subject("git", "src/app.py")
@@ -269,6 +324,16 @@ class ArchiveCase(ProjectCase):
 
 
 class ArchiveWithoutGitTest(ArchiveCase):
+    def test_invalid_protections_are_consistent_across_check_init_and_archive(self) -> None:
+        for raw in ("null", "[42]", "literal.txt", "[file#fragment]"):
+            with self.subTest(raw=raw):
+                self.write_task(render_task(protected_paths=raw))
+                before = tree_snapshot(self.project)
+                self.assertFailsWith(self.check("--full"), "protected_paths")
+                assert_refused(self, project_memory("init", self.project, "--adapter", "claude"), "protected_paths")
+                assert_refused(self, self.archive(TASK_ID), "protected_paths")
+                self.assertEqual(tree_snapshot(self.project), before)
+
     def test_archive_moves_the_task_and_rewrites_its_paths(self) -> None:
         self.finished_task_with_records()
         self.assertPasses(self.check("--full"))

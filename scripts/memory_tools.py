@@ -35,9 +35,13 @@ from check_project_memory import (
     sha256,
     v3_git_head,
     v3_git_ignored,
+    v3_git_regular_file,
+    v3_git_scope_error,
     v3_git_status,
     v3_project_relative_path,
+    v3_protected_paths,
     v3_review_required,
+    v3_visible_git_paths,
     v3_worktree_digest,
 )
 from flat_yaml import parse_flat_yaml_text, parse_scalar
@@ -107,12 +111,6 @@ def require_git_repository(project_root: Path) -> str:
     return head
 
 
-def blob_in_head(project_root: Path, path: str) -> bool:
-    # "./" makes the path relative to the project root even inside a larger repository.
-    result = run_git(project_root, "cat-file", "-t", f"HEAD:./{path}")
-    return result.returncode == 0 and result.stdout.strip() == b"blob"
-
-
 def subject_lines(project_root: Path, kind: str, raw_paths: list[str]) -> list[str]:
     paths = [contained_path(project_root, raw) for raw in raw_paths]
     for path, _ in paths:
@@ -135,7 +133,7 @@ def subject_lines(project_root: Path, kind: str, raw_paths: list[str]) -> list[s
     for path, target in paths:
         if target.exists() and not target.is_file():
             raise Refusal(f"not a regular file: {path}")
-        if not target.exists() and not blob_in_head(project_root, path):
+        if not target.exists() and not v3_git_regular_file(project_root, head, path):
             raise Refusal(f"not a file in the worktree or HEAD: {path}")
     names = [path for path, _ in paths]
     ignored = v3_git_ignored(project_root, names)
@@ -147,21 +145,17 @@ def subject_lines(project_root: Path, kind: str, raw_paths: list[str]) -> list[s
             f"use a sha256 subject for a single file: project_memory.py subject {project_root} sha256 <path>"
         )
     if kind == "git":
-        dirty = [path for path in names if not blob_in_head(project_root, path)]
-        status = v3_git_status(project_root, *names)
-        if status is None:
-            raise Refusal("cannot read git status")
-        if status or dirty:
+        problem = v3_git_scope_error(project_root, head, names)
+        if problem:
             raise UncommittedPaths(
-                "paths have uncommitted or untracked changes, so no commit names them yet; "
-                "commit first, or use a worktree subject: "
-                f"project_memory.py subject {project_root} worktree {' '.join(names)}"
+                f"{problem}. For visible changes, commit first or use a worktree subject. "
+                "For a single file Git cannot observe, use a sha256 subject."
             )
         value = f"git:{head}"
     else:
         digest = v3_worktree_digest(project_root, names)
         if digest is None:
-            raise Refusal("cannot compute the worktree digest from git")
+            raise Refusal("cannot compute the worktree digest; check Git index flags or use sha256 for a single file")
         value = f"worktree:{digest}"
     lines = [f'subject: "{value}"', f"subject_paths: [{', '.join(yaml_path(path) for path in names)}]"]
     return checked_round_trip(lines, {"subject": value, "subject_paths": names})
@@ -306,10 +300,83 @@ def git_dirty(project_root: Path, paths: list[str]) -> bool:
 
 
 def git_tracked(project_root: Path, paths: list[str]) -> set[str]:
-    result = run_git(project_root, "ls-files", "-z", "--", *paths)
-    if result.returncode != 0:
-        raise Refusal("cannot read the git index")
-    return {name.decode("utf-8", errors="surrogateescape") for name in result.stdout.split(b"\0") if name}
+    tracked = v3_visible_git_paths(project_root, paths)
+    if tracked is None:
+        raise Refusal("cannot verify git index entries; check for assume-unchanged or skip-worktree flags")
+    return tracked
+
+
+def check_archive_destinations(plan: ArchivePlan, moved_files: list[Path]) -> None:
+    """Ask Git which files would be added, including rules moved with the task.
+
+    New names must all be discoverable. An ignored subset can silently disappear
+    from a successful directory add. Use an empty index, intent-to-add and empty
+    files, except for the ignore rules. No real content is passed to clean filters.
+    """
+    import subprocess
+
+    def git_path(option: str) -> Path:
+        result = run_git(plan.project_root, "rev-parse", option)
+        if result.returncode or not result.stdout:
+            raise Refusal("cannot locate the git worktree for the archive check")
+        return Path(os.fsdecode(result.stdout.removesuffix(b"\n")))
+
+    root = git_path("--show-toplevel")
+    git_dir = git_path("--absolute-git-dir")
+    target = plan.destination.relative_to(root)
+    updated = {rewrite.path: rewrite.updated for rewrite in plan.rewrites}
+    with tempfile.TemporaryDirectory(prefix="project-memory-paths-") as folder:
+        scratch = Path(folder).resolve()
+        tree = scratch / "worktree"
+        (tree / target).mkdir(parents=True)
+        (scratch / "objects").mkdir()
+        for parent in target.parents:
+            ignore = parent / ".gitignore"
+            path = root / ignore
+            if path.is_file() and not path.is_symlink():
+                (tree / ignore).write_bytes(updated.get(path, path.read_bytes()))
+        expected = set()
+        for source in moved_files:
+            name = target / source.relative_to(plan.source)
+            expected.add(name.as_posix())
+            file = tree / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            if file.name == ".gitignore":
+                file.write_bytes(updated.get(source, source.read_bytes()))
+            else:
+                file.touch()
+
+        env = dict(
+            os.environ, GIT_DIR=str(git_dir), GIT_WORK_TREE=str(tree),
+            GIT_INDEX_FILE=str(scratch / "index"), GIT_OBJECT_DIRECTORY=str(scratch / "objects"),
+        )
+        options = [
+            "--literal-pathspecs", "-c", "core.hooksPath=" + os.devnull,
+            "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false",
+        ]
+        # A relative excludes file is resolved against the original Git root.
+        excludes = run_git(plan.project_root, "config", "--path", "--get", "core.excludesFile")
+        if excludes.returncode not in (0, 1):
+            raise Refusal("cannot read git's exclude configuration")
+        value = os.fsdecode(excludes.stdout.removesuffix(b"\n"))
+        if value and not Path(value).is_absolute():
+            options.extend(("-c", f"core.excludesFile={root / value}"))
+
+        def probe(*args: str) -> bytes:
+            result = subprocess.run(
+                ["git", *options, *args], cwd=tree, env=env, capture_output=True, check=False
+            )
+            if result.returncode:
+                raise Refusal(f"git cannot stage {target}; check the archive destination and ignore rules")
+            return result.stdout
+
+        probe("add", "--intent-to-add", "--", target.as_posix())
+        staged = {os.fsdecode(name) for name in probe("ls-files", "-z").split(b"\0") if name}
+        if staged != expected:
+            raise Refusal(
+                "git cannot stage the exact archive file set; check ignore rules for: "
+                + ", ".join(sorted(expected ^ staged))
+            )
 
 
 def inside_git_worktree(project_root: Path) -> bool:
@@ -501,11 +568,6 @@ def archived_references(project_root: Path, views: list[TaskView], moved_folder:
     return found
 
 
-def protection_covers(protected: str, path: PurePosixPath) -> bool:
-    candidate = PurePosixPath(protected)
-    return candidate == path or candidate in path.parents
-
-
 def plan_archive(project_root: Path, task_id: str) -> ArchivePlan:
     if not V3_TASK_NAME_RE.fullmatch(task_id):
         raise Refusal(f"invalid task id: {task_id}")
@@ -596,18 +658,21 @@ def plan_archive(project_root: Path, task_id: str) -> ArchivePlan:
     moved_folder = PurePosixPath(relative(source))
     created_folder = PurePosixPath(relative(destination))
     for view in views:
-        for raw in as_list(view.task.get("protected_paths")):
-            protected = str(raw or "").strip()
-            if not protected:
-                continue
+        errors: list[str] = []
+        paths = v3_protected_paths(
+            project_root, view.task.get("protected_paths"), f"{relative(view.task_file)}:protected_paths", errors
+        )
+        if errors:
+            raise Refusal(errors[0])
+        for protected, candidate in paths:
             touched = [
                 (action, folder)
                 for action, folder in (("move", moved_folder), ("create", created_folder))
-                if protection_covers(protected, folder) or PurePosixPath(protected).is_relative_to(folder)
+                if folder.is_relative_to(candidate) or candidate.is_relative_to(folder)
             ]
             touched += [
                 ("rewrite", PurePosixPath(relative(path))) for path in rewrites
-                if protection_covers(protected, PurePosixPath(relative(path)))
+                if path.relative_to(project_root).is_relative_to(candidate)
             ]
             if touched:
                 action, path = touched[0]
@@ -649,6 +714,15 @@ def plan_archive(project_root: Path, task_id: str) -> ArchivePlan:
     if plan.in_git:
         if git_dirty(project_root, [relative(source)]):
             raise Refusal(f"work/active/{task_id}/ has uncommitted or untracked changes; commit them first")
+        tracked = git_tracked(project_root, [relative(source)])
+        moved = {relative(path) for path in moved_files}
+        if moved != tracked:
+            raise Refusal(
+                "archive source contains missing files or files not tracked by git (including ignored files): "
+                + ", ".join(sorted(moved ^ tracked))
+            )
+        if git_tracked(project_root, [relative(destination)]) or git_dirty(project_root, [relative(destination)]):
+            raise Refusal(f"archive destination already has git entries or changes: {relative(destination)}")
         rewrite_names = [relative(path) for path in rewrites]
         if rewrite_names:
             tracked = git_tracked(project_root, rewrite_names)
@@ -664,6 +738,7 @@ def plan_archive(project_root: Path, task_id: str) -> ArchivePlan:
                     "files that archive would rewrite have uncommitted changes; commit them first: "
                     + ", ".join(others)
                 )
+        check_archive_destinations(plan, moved_files)
 
     for path in scanned:
         if path.suffix.lower() not in TEXT_SUFFIXES:
@@ -875,5 +950,5 @@ def archive_main(argv: list[str]) -> int:
         staged = [relative(plan.source), relative(plan.destination)]
         staged += [relative(rewrite.final) for rewrite in plan.rewrites if not rewrite.final.is_relative_to(plan.destination)]
         print("archive never stages or commits. Stage exactly its changes, then commit:")
-        print(f"  git -C {shlex.quote(str(project_root))} add -A -- {' '.join(shlex.quote(path) for path in staged)}")
+        print(f"  git -C {shlex.quote(str(project_root))} --literal-pathspecs add -A -- {' '.join(shlex.quote(path) for path in staged)}")
     return EXIT_OK

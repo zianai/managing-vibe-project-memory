@@ -566,6 +566,16 @@ V3_REQUIRED_TASK_KEYS = (
 )
 
 
+V3_TASK_BOOLEAN_FIELDS = (
+    "review_current",
+    "handoff_current",
+    "completion_claim",
+    "implementation_started",
+    "material_deviation",
+    "human_completion_reserved",
+)
+
+
 V3_CONFORMANCE_STATUSES = {
     "not_required",
     "pending",
@@ -704,6 +714,26 @@ def v3_project_relative_path(
     return target
 
 
+def v3_protected_paths(
+    project_root: Path, values: Any, label: str, errors: list[str]
+) -> list[tuple[str, Path]]:
+    """Resolve the same file and directory protections for check, init and archive."""
+    if not isinstance(values, list):
+        errors.append(f"{label} must be a list of project-relative paths")
+        return []
+    paths = []
+    for index, value in enumerate(values):
+        if not isinstance(value, str) or "#" in value:
+            errors.append(f"{label}[{index}] must be a project-relative path string without a fragment")
+            continue
+        target = v3_project_relative_path(
+            project_root, value, f"{label}[{index}]", errors, require_exists=False, require_file=False
+        )
+        if target is not None:
+            paths.append((value, target.relative_to(project_root)))
+    return paths
+
+
 def v3_git_head(project_root: Path) -> str | None:
     result = run_git(project_root, "rev-parse", "HEAD")
     if result.returncode != 0:
@@ -716,7 +746,7 @@ def v3_git_status(project_root: Path, *pathspecs: str) -> bytes | None:
     args = ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
     if pathspecs:
         args.extend(("--", *pathspecs))
-    result = run_git(project_root, *args)
+    result = run_git(project_root, "--literal-pathspecs", *args)
     return result.stdout if result.returncode == 0 else None
 
 
@@ -727,13 +757,48 @@ def v3_git_ignored(project_root: Path, subject_paths: list[str]) -> list[str] | 
     digest would not change when their bytes change.
     """
     result = run_git(
-        project_root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", *subject_paths
+        project_root, "--literal-pathspecs", "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", *subject_paths
     )
     if result.returncode != 0:
         return None
     return sorted(
         name.decode("utf-8", errors="surrogateescape") for name in result.stdout.split(b"\0") if name
     )
+
+
+def v3_git_regular_file(project_root: Path, commit: str, path: str) -> bool:
+    """Match a regular file in the named tree, relative to this project even in a monorepo."""
+    entry = run_git(project_root, "--literal-pathspecs", "ls-tree", "-z", commit, "--", path)
+    return entry.returncode == 0 and entry.stdout.startswith((b"100644 blob ", b"100755 blob "))
+
+
+def v3_visible_git_paths(project_root: Path, paths: list[str]) -> set[str] | None:
+    """Return tracked paths, or None if Git could omit changes to any of them."""
+    index = run_git(project_root, "--literal-pathspecs", "ls-files", "-v", "-z", "--", *paths)
+    entries = index.stdout.split(b"\0")
+    if index.returncode or any(line and not line.startswith(b"H ") for line in entries):
+        return None
+    return {os.fsdecode(line[2:]) for line in entries if line}
+
+
+def v3_git_scope_error(project_root: Path, commit: str, paths: list[str]) -> str | None:
+    """Use the same coverage and freshness rules when printing and checking a current claim."""
+    for path in paths:
+        target = project_root / path
+        if not v3_git_regular_file(project_root, commit, path):
+            if not target.exists():
+                return f"subject path never identifies a regular file in the worktree or named commit: {path}"
+            return f"subject path is not a regular file in the named commit: {path}"
+        if not target.is_file() or target.is_symlink():
+            return f"subject path must be a regular file in the worktree: {path}"
+
+    # A clean status alone is inconclusive for skipped or assume-unchanged entries.
+    if v3_visible_git_paths(project_root, paths) != set(paths):
+        return "declared paths must be tracked without assume-unchanged or skip-worktree flags"
+    diff = run_git(project_root, "--literal-pathspecs", "diff", "--quiet", commit, "--", *paths)
+    if diff.returncode or v3_git_status(project_root, *paths) != b"":
+        return "declared paths differ from the commit or are not clean"
+    return None
 
 
 # Domain separator hashed first into every worktree:/patch: digest. Changing it
@@ -745,10 +810,10 @@ def v3_worktree_digest(project_root: Path, subject_paths: list[str]) -> str | No
     head = v3_git_head(project_root)
     if head is None:
         return None
-    if not subject_paths:
+    if not subject_paths or v3_visible_git_paths(project_root, subject_paths) is None:
         return None
     status = v3_git_status(project_root, *subject_paths)
-    diff = run_git(project_root, "diff", "--binary", "HEAD", "--", *subject_paths)
+    diff = run_git(project_root, "--literal-pathspecs", "diff", "--binary", "HEAD", "--", *subject_paths)
     if status is None or diff.returncode != 0:
         return None
     digest = hashlib.sha256()
@@ -760,6 +825,7 @@ def v3_worktree_digest(project_root: Path, subject_paths: list[str]) -> str | No
     digest.update(diff.stdout)
     untracked = run_git(
         project_root,
+        "--literal-pathspecs",
         "ls-files",
         "--others",
         "--exclude-standard",
@@ -840,20 +906,18 @@ def v3_validate_subject(
             if exists.returncode != 0:
                 errors.append(f"{label}: archived git subject does not name an existing commit")
             return
-        for path, target in path_targets:
-            in_subject = run_git(project_root, "cat-file", "-t", f"{expected}:{path}")
-            subject_is_file = in_subject.returncode == 0 and in_subject.stdout.strip() == b"blob"
-            current_is_file = target.is_file() and not target.is_symlink()
-            if target.exists() and not current_is_file:
-                errors.append(f"{label}: subject path must be a regular file: {path}")
-            if not current_is_file and not subject_is_file:
-                errors.append(f"{label}: subject path never identifies a regular file in the worktree or named commit: {path}")
-        diff = run_git(project_root, "diff", "--quiet", expected, "--", *paths)
-        status = v3_git_status(project_root, *paths)
-        if exists.returncode != 0 or diff.returncode != 0 or status is None or status:
+        if any("#" in path for path in paths):
+            errors.append(f"{label}: git subject_paths must name literal files without #fragments")
+            return
+        if len(path_targets) != len(paths):
+            return  # The reference resolver already reported the invalid paths.
+        names = [target.relative_to(project_root).as_posix() for _, target in path_targets]
+        problem = v3_git_scope_error(project_root, expected, names)
+        if exists.returncode != 0 or problem:
             errors.append(
-                f"{label}: git subject is stale for its declared subject_paths; "
-                "print a current one with `project_memory.py subject <project-root> git|worktree <path>...`"
+                f"{label}: git subject is stale for its declared subject_paths; {problem or 'unknown commit'}. "
+                "Print a current one with `project_memory.py subject <project-root> git|worktree <path>...` "
+                "or use sha256 for a single local artifact"
             )
         return
     if value.startswith("worktree:") or value.startswith("patch:"):
@@ -862,20 +926,21 @@ def v3_validate_subject(
             if not SHA256_RE.fullmatch(expected):
                 errors.append(f"{label}: archived worktree subject must be a 64-character hex digest")
             return
+        if any("#" in path for path in paths):
+            errors.append(f"{label}: worktree subject_paths must name literal files without #fragments")
+            return
         head = v3_git_head(project_root)
         for path, target in path_targets:
-            in_head = (
-                run_git(project_root, "cat-file", "-t", f"{head}:{path}")
-                if head is not None
-                else None
-            )
-            head_is_file = in_head is not None and in_head.returncode == 0 and in_head.stdout.strip() == b"blob"
+            head_is_file = head is not None and v3_git_regular_file(project_root, head, path)
             current_is_file = target.is_file() and not target.is_symlink()
             if target.exists() and not current_is_file:
                 errors.append(f"{label}: subject path must be a regular file: {path}")
             if not current_is_file and not head_is_file:
                 errors.append(f"{label}: subject path never identifies a regular file in the worktree or HEAD: {path}")
         ignored = v3_git_ignored(project_root, paths) if paths else []
+        if ignored is None:
+            errors.append(f"{label}: cannot check Git ignore rules for subject_paths")
+            return
         if ignored:
             errors.append(
                 f"{label}: worktree subject cannot bind git-ignored files, whose bytes are not in the digest: "
@@ -1311,6 +1376,9 @@ def v3_validate_task(
     for key in V3_REQUIRED_TASK_KEYS:
         if key not in task:
             errors.append(f"{relative}/task.yaml: missing required field '{key}'")
+    for field in V3_TASK_BOOLEAN_FIELDS:
+        if field in task and not isinstance(task[field], bool):
+            errors.append(f"{relative}/task.yaml: {field} must be an unquoted boolean (true or false)")
 
     task_id = str(task.get("id") or "").strip()
     if task_id != task_dir.name:
@@ -1397,18 +1465,8 @@ def v3_validate_task(
             if path is not None:
                 resolved_refs[field].append(path)
 
-    protected_paths = [str(value).strip() for value in as_list(task.get("protected_paths"))]
-    for index, value in enumerate(protected_paths):
-        path = v3_project_relative_path(
-            project_root,
-            value,
-            f"{relative}/task.yaml:protected_paths[{index}]",
-            errors,
-            require_exists=False,
-            require_file=False,
-        )
-        if path is None:
-            continue
+    if "protected_paths" in task:
+        v3_protected_paths(project_root, task["protected_paths"], f"{relative}/task.yaml:protected_paths", errors)
 
     authority_basis = str(task.get("authorization_basis") or "").strip().lower()
     if authority_basis and not SLUG_RE.fullmatch(authority_basis):

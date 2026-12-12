@@ -139,6 +139,68 @@ class ArchiveGitOwnershipTest(AuditArchiveCase):
         super().setUp()
         self.git_init()
 
+    def assertArchiveRefusedWithoutWrites(self, fragment: str) -> None:
+        # Include the real index, object database and any previously staged user edits.
+        def snapshot() -> dict[Path, bytes]:
+            return {p: p.read_bytes() for p in self.project.rglob("*") if p.is_file()}
+
+        before = snapshot()
+        for flags in (("--dry-run",), ()):
+            with self.subTest(flags=flags):
+                result = self.archive(TASK_ID, *flags)
+                self.assertEqual(result.returncode, 2, output(result))
+                self.assertIn(fragment, output(result))
+                self.assertEqual(snapshot(), before)
+                self.assertFalse((self.project / ARCHIVED_TASK).exists())
+
+    def test_refuses_an_assume_unchanged_source_file(self) -> None:
+        self.finished_task_with_records()
+        self.commit("base")
+        self.git("update-index", "--assume-unchanged", f"{ACTIVE_TASK}/decisions.md")
+        (self.task_dir / "decisions.md").write_text("local change\n", encoding="utf-8")
+        self.assertArchiveRefusedWithoutWrites("assume-unchanged")
+
+    def test_refuses_a_skip_worktree_rewrite(self) -> None:
+        self.finished_task_with_records()
+        self.commit("base")
+        self.git("update-index", "--skip-worktree", "project/state.yaml")
+        self.assertArchiveRefusedWithoutWrites("skip-worktree")
+
+    def test_refuses_to_move_an_ignored_local_file(self) -> None:
+        self.finished_task_with_records()
+        (self.project / ".gitignore").write_text(f"{ACTIVE_TASK}/local.txt\n", encoding="utf-8")
+        (self.task_dir / "local.txt").write_text("local fixture only\n", encoding="utf-8")
+        self.commit("base")
+        self.assertArchiveRefusedWithoutWrites("not tracked by git")
+
+    def test_refuses_ignored_destination_with_unrelated_staged_changes(self) -> None:
+        self.finished_task_with_records()
+        (self.project / ".gitignore").write_text("work/archive/\n", encoding="utf-8")
+        self.commit("base")
+        (self.project / "unrelated.txt").write_text("other work\n", encoding="utf-8")
+        self.git("add", "unrelated.txt")
+        self.assertArchiveRefusedWithoutWrites("cannot stage")
+
+    def test_refuses_partial_destination_ignored_by_git_info_exclude(self) -> None:
+        self.finished_task_with_records()
+        self.commit("base")
+        (self.project / ".git/info/exclude").write_text(f"{ARCHIVED_TASK}/decisions.md\n", encoding="utf-8")
+        self.assertArchiveRefusedWithoutWrites("cannot stage")
+
+    def test_refuses_relative_excludes_file_hiding_an_archived_file(self) -> None:
+        self.finished_task_with_records()
+        self.git("config", "core.excludesFile", "local-excludes")
+        (self.project / "local-excludes").write_text(f"{ARCHIVED_TASK}/decisions.md\n", encoding="utf-8")
+        self.commit("base")
+        self.assertArchiveRefusedWithoutWrites("cannot stage")
+
+    def test_refuses_ignore_rule_that_would_move_with_the_task(self) -> None:
+        self.finished_task_with_records()
+        self.commit("tracked decision")
+        (self.task_dir / ".gitignore").write_text("decisions.md\n", encoding="utf-8")
+        self.commit("already tracked at source, ignored at the new path")
+        self.assertArchiveRefusedWithoutWrites("cannot stage")
+
     def test_ignored_untracked_file_is_never_rewritten(self) -> None:
         note = self.project / "project" / "private.md"
         note.write_text(f"Untracked note about {ACTIVE_TASK}/task.yaml\n", encoding="utf-8")
@@ -175,6 +237,10 @@ class ArchiveGitOwnershipTest(AuditArchiveCase):
         self.git("commit", "-qm", "archive")
         self.assertEqual(self.git("status", "--porcelain"), "M project/other-person.txt")
         self.assertPasses(self.check("--full"))
+        clone = self.tmp / "fresh"
+        self.git("clone", "--quiet", "--no-local", ".", str(clone))
+        self.assertEqual(tree_snapshot(clone / ARCHIVED_TASK), tree_snapshot(self.project / ARCHIVED_TASK))
+        self.assertPasses(project_memory("check", clone, "--full"))
 
     def test_readme_no_longer_stages_whole_folders(self) -> None:
         readme = (SKILL_ROOT / "README.md").read_text(encoding="utf-8")

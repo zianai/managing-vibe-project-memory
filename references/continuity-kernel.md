@@ -90,6 +90,9 @@ traverse symlinks. An external mutable link may appear only as context inside a
 local referenced note; it is not authority. `scope` is a semantic boundary, not
 a mandatory exact file allowlist. `protected_paths` is exact hard protection:
 do not modify, stage, commit, delete, move, overwrite, or stash those paths.
+Before creating any files, initialization checks the planned outputs against
+every active task's file and directory protections. It refuses the entire
+plan if it cannot read the protections. Existing outputs remain untouched.
 
 Status is descriptive recovery metadata. Protocol 3.0 does not impose one fixed lifecycle or forbid project extensions. Only a declared claim activates the matching consistency rule: for example, passed verification requires an exact reviewed subject and verdict; design approval requires human evidence; an executed external action requires an action record.
 
@@ -165,12 +168,16 @@ python3 <skill-dir>/scripts/project_memory.py archive <project-root> <task-id>
   - the move (the folder it empties or the `work/archive/<id>` it creates) or a rewrite touches a path that any active task, the archived one included, lists in `protected_paths`;
   - the change would invalidate a claim the checker still validates: a `sha256:` subject of any task, active or archived, whose file would be rewritten, or another active task's `git:`/`worktree:` subject whose paths would be moved or rewritten;
   - an archived record references a file inside the task being moved, in any spelling the checker accepts, such as `./work/active/<id>/…` (archived history is never edited, so the reference would break). Archived tasks are read as the checker reads them: one malformed record, or a task declaring another version, does not hide that task's other references;
-  - in a Git repository, the task folder has uncommitted or untracked changes, or a file it would rewrite is untracked, ignored, or modified. Commit those first.
+  - in a Git repository, a source file is missing, modified or untracked (including ignored files), a file to rewrite has uncommitted changes or is untracked, or an index flag hides changes in the archive scope. Keep private files outside the task folder. Commit only intended changes.
+  - the destination conflicts with existing Git entries or Git would omit any moved files at their new paths. Both planning modes test the expected destination names in a temporary index with the applicable ignore rules.
 - The archive must not add a `check --full` error: archive runs the full check, applies the plan, runs it again, and rolls everything back (exit `2`, listing the added errors) if a new error appears. This holds whether or not the project passed before; an error that existed before and only moved with the task (now naming `work/archive/<id>`) is not new.
 - Each rewrite replaces the file atomically. If a step fails, it restores every byte, verifies the result, and moves the folder back; if the rollback cannot be completed it exits `3`, lists each residue, and saves the original bytes to a backup folder.
-- It never stages or commits. After a successful run it prints a `git add -A -- …` command that names only the moved folder and the other rewritten files.
+- It leaves the project index untouched and never commits. After a successful run it prints a `git --literal-pathspecs add -A -- …` command that names only the moved folder and the other rewritten files.
 
-Afterwards stage with the printed command (not whole folders, which can sweep in someone else's uncommitted work), and commit. The archived task's claims are then checked as history (see above).
+Afterwards review the printed paths and stage only the intended changes. Check
+the exit code and inspect `git diff --cached --name-status` before committing.
+Preflight checks path coverage at planning time. Concurrent changes, filters
+and filesystem errors can still affect a later staging command. The archived task's claims are then checked as history (see above).
 
 ## Record Templates
 

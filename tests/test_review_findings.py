@@ -397,6 +397,71 @@ class YamlSubsetTest(ProjectCase):
         self.assertEqual(result.returncode, 1, output(result))
 
 
+class InitializerProtectionTest(ProjectCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.other = self.task_dir.parent / "T-002-other"
+        self.other.mkdir()
+        self.record = self.other / "task.yaml"
+
+    def assertRefusedWithoutWrites(self, reason: str) -> None:
+        def snapshot():
+            return {p: p.read_bytes() if p.is_file() else None for p in self.project.rglob("*")}
+
+        before = snapshot()
+        for flags in (("--dry-run",), ()):
+            result = run_script(
+                INIT_SCRIPT, self.project, "--adapter", "codex", "--adapter", "claude", "--with-milestones", *flags
+            )
+            self.assertEqual(result.returncode, 2, output(result))
+            self.assertIn(reason, result.stderr)
+            self.assertIn(self.other.name, result.stderr)
+            self.assertNotIn("CREATE ", result.stdout)
+            self.assertEqual(snapshot(), before)
+
+    def test_other_task_protects_file_and_directory_before_any_create(self) -> None:
+        for paths in ("[CLAUDE.md]", "[./milestones/M01/]"):
+            with self.subTest(paths=paths):
+                self.record.write_text(render_task(id=self.other.name, protected_paths=paths), encoding="utf-8")
+                self.assertRefusedWithoutWrites("planned initialization output is protected")
+
+    def test_unknown_protections_block_creation_but_not_a_noop(self) -> None:
+        self.assertRefusedWithoutWrites("task.yaml")
+        for text in (
+            "invalid yaml",
+            render_task(id=self.other.name, schema_version="2"),
+            render_task(id=self.other.name, protected_paths=None),
+            render_task(id=self.other.name, protected_paths="[null]"),
+            render_task(id=self.other.name, protected_paths="[../invalid]"),
+        ):
+            with self.subTest(text=text):
+                self.record.write_text(text, encoding="utf-8")
+                self.assertRefusedWithoutWrites("task.yaml")
+                self.assertPasses(run_script(INIT_SCRIPT, self.project))
+
+    def test_other_task_may_protect_missing_initial_task_record(self) -> None:
+        (self.task_dir / "task.yaml").unlink()
+        self.record.write_text(
+            render_task(id=self.other.name, protected_paths=f"[{ACTIVE_TASK}/]"), encoding="utf-8"
+        )
+        self.assertRefusedWithoutWrites("planned initialization output is protected")
+        self.record.write_text(render_task(id=self.other.name), encoding="utf-8")
+        self.assertPasses(run_script(INIT_SCRIPT, self.project))
+        self.assertTrue((self.task_dir / "task.yaml").is_file())
+
+    def test_existing_protected_output_is_skipped_while_other_creates_proceed(self) -> None:
+        existing = self.project / "CLAUDE.md"
+        existing.write_text("Keep this project entry.", encoding="utf-8")
+        self.record.write_text(
+            render_task(id=self.other.name, protected_paths="[CLAUDE.md, milestones/M010/]"), encoding="utf-8"
+        )
+        result = run_script(INIT_SCRIPT, self.project, "--adapter", "claude", "--with-milestones")
+        self.assertPasses(result)
+        self.assertIn("SKIP CLAUDE.md", result.stdout)
+        self.assertEqual(existing.read_text(encoding="utf-8"), "Keep this project entry.")
+        self.assertTrue((self.project / "milestones/M01/brief.md").is_file())
+
+
 # ---------------------------------------------------------------------------
 # Finding 7: symlinks above the project root are the user's environment
 # ---------------------------------------------------------------------------

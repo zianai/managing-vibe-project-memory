@@ -51,7 +51,7 @@ remaining exception is listed in [Known Disagreements](#known-disagreements).
 | `acceptance` | required | list or string | at least one nonempty value; whether it is satisfied is not checked |
 | `risk` | required | `low`, `medium`, `high` | valid level; not below any `risk_reasons` floor; `high` whenever the task is high-impact |
 | `risk_reasons` | required | see [Risk Reasons](#risk-reasons) | at least one nonempty reason; an unlisted value produces a `WARNING` |
-| `protected_paths` | required | list of paths | path-list rules |
+| `protected_paths` | required | list of path strings | file or directory names without fragments, subject to path-list rules. Initialization and archive check protections across all active tasks |
 | `context_refs` | required | list of file refs | file-reference rules |
 | `decision_refs` | required | list of file refs | file-reference rules |
 | `evidence_refs` | required | list of file refs | file-reference rules |
@@ -91,15 +91,23 @@ remaining exception is listed in [Known Disagreements](#known-disagreements).
 
 ### Claims And Completion
 
+Use unquoted YAML booleans for the optional task switches `completion_claim`,
+`implementation_started`, `material_deviation`, `human_completion_reserved`,
+`handoff_current` and `review_current`. A missing switch or `false` does not
+activate that switch. Other conditions such as a completed status still apply.
+Quoted values, numbers, nulls and lists fail validation, including on archived
+tasks checked with `--full`. Inspect older records before correcting a type.
+Confirm the intended value and recheck any claim it activates.
+
 | Field | Required / when | Allowed values | Checker enforces |
 | --- | --- | --- | --- |
-| `completion_claim` | optional | `true` | `true`, or `status` `done`/`completed`, activates completion rules |
-| `implementation_started` | optional | `true` | forbids placeholders and `unresolved_choices`; with `visual_alignment: reserved`, needs `visual_alignment_status` |
+| `completion_claim` | optional | `true`, `false` | `true`, or `status` `done`/`completed`, activates completion rules |
+| `implementation_started` | optional | `true`, `false` | `true` forbids placeholders and `unresolved_choices`; with `visual_alignment: reserved`, needs `visual_alignment_status` |
 | `unresolved_choices` | optional | list | a nonempty list with `implementation_started: true` or a completion claim is an error |
 | `completion_acceptance_ref` | completion when `risk: high`, `material_deviation: true`, `residual_risk` set, or `human_completion_reserved: true` | claim file | must be set; claim-file rules |
-| `material_deviation` | optional | `true` | requires `completion_acceptance_ref` at completion |
+| `material_deviation` | optional | `true`, `false` | `true` requires `completion_acceptance_ref` at completion |
 | `residual_risk` | optional | any non-empty value | requires `completion_acceptance_ref` at completion |
-| `human_completion_reserved` | optional | `true` | requires `completion_acceptance_ref` at completion |
+| `human_completion_reserved` | optional | `true`, `false` | `true` requires `completion_acceptance_ref` at completion |
 | `result_status` | forbidden | — | error: use `completion_claim: true` |
 
 High-impact completion additionally requires `review_ref` with a passing
@@ -118,7 +126,7 @@ that will not run from `action_refs`.
 | `handoff_current` | optional | `true`, `false` | `true` validates the handoff front matter (`task_ref`, subject freshness) |
 | `handoff_subject_ref` | optional; has no effect | file ref | file-reference rules, then a `WARNING` that it has no effect: the handoff's own `subject_ref` binds the subject |
 | `review_ref` | required when `review_current: true`, at high-impact completion, or with a conformance claim | claim file | claim-file rules; when required, the review front matter and body are validated |
-| `review_current` | optional | `true` | activates review validation |
+| `review_current` | optional | `true`, `false` | `true` activates review validation |
 | `verification_mode`, `verification_status`, `verification_subject`, `verification_subject_ref`, `verification_subject_paths`, `verification_actor`, `verification_actor_modified_subject`, `review_subject`, `review_subject_ref`, `review_subject_paths`, `review_mode`, `review_verdict` | forbidden | — | error: these belong only in review front matter |
 
 ### Visual Alignment
@@ -219,9 +227,16 @@ and paste the output into the front matter. The command refuses (exit `2`) git-i
 `#fragment`; it quotes names that YAML would otherwise read as a number, boolean
 or null, so its output always reads back unchanged.
 
+For current Git and worktree claims, path names are literal and relative to
+the project root, including when that root is a subdirectory of a repository.
+An index entry marked assume-unchanged or skip-worktree can hide changes.
+Use a single-file `sha256:` claim if Git cannot reliably observe the file.
+Recompute any current digest previously created with a name that Git
+could have treated as a pattern. The historical rules below still apply.
+
 | Kind | Use when | Produce with | Active task: checker enforces | Archived task: checker enforces |
 | --- | --- | --- | --- | --- |
-| `git:<full-sha>` (40 or 64 hex) | the work is committed | `subject <root> git <path>...` (prints `subject` and `subject_paths`) | full 40/64-hex SHA (a branch, tag, `HEAD` or abbreviated SHA is an error, because it moves with new commits); commit exists; `subject_paths` required; each path is a regular file in the worktree or commit; paths unchanged since the commit and clean in `git status` | full SHA of an existing commit; `subject_paths` required |
+| `git:<full-sha>` (40 or 64 hex) | the work is committed | `subject <root> git <path>...` (prints `subject` and `subject_paths`) | full 40/64-hex SHA (a branch, tag, `HEAD` or abbreviated SHA is an error, because it moves with new commits); commit exists; `subject_paths` required; each literal path names a regular file in both the named commit and the current worktree, with no changes to the declared paths | full SHA of an existing commit; `subject_paths` required |
 | `worktree:<sha256>` | the work is not committed yet | `subject <root> worktree <path>...` (prints `subject` and `subject_paths`) | recomputed digest of `HEAD`, `git status`, the diff against `HEAD`, and untracked files under `subject_paths` (required) must match; the digest includes `HEAD`, so any new commit makes it stale; use `git:` for committed work; an untracked git-ignored file under `subject_paths` is an error, because its bytes are not in the digest (bind it with `sha256:`) | 64 hex characters |
 | `patch:<sha256>` | still accepted alias of `worktree:`; don't use it in new records | `subject <root> worktree <path>...`, then use `worktree:` | same as `worktree:` | same as `worktree:` |
 | `sha256:<hex>` | one artifact file (export, payload, render) | `subject <root> sha256 <path>` (prints `subject` and `subject_ref`) | SHA-256 of `subject_ref` matches | SHA-256 of `subject_ref` matches |

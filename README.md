@@ -250,7 +250,7 @@ python3 "<skill-dir>/scripts/init_project_memory.py" "<project-root>" \
   --project-name "Project Name"
 ```
 
-初始化器不会覆盖已有路径。如果现有状态不兼容、根 `AGENTS.md` 需要人工合并、目标路径受保护或项目内的路径通过符号链接改变权威位置，它会在写入前停止。项目根目录会先解析为真实路径：根目录本身或其上级目录是符号链接（如 macOS 的 `/tmp`）是允许的，保护只覆盖根目录及其以下的权威路径。
+初始化器会跳过已有文件，预演和实际创建都会先检查所有活动任务的 `protected_paths`。只要有一项待建文件受保护，或无法确认保护范围，整批创建就会停止。现有状态不兼容、根 `AGENTS.md` 需要人工合并或项目内发生符号链接重定向时，也会在写入前停止。项目根目录会先解析为真实路径：根目录本身或其上级目录是符号链接（如 macOS 的 `/tmp`）是允许的，保护只覆盖根目录及其以下的权威路径。
 
 ### 4. 验证恢复焦点
 
@@ -316,7 +316,9 @@ python3 "<skill-dir>/scripts/project_memory.py" guide continuity-kernel
 
 `subject <project-root> {git|worktree|sha256} <path>...` 只读地打印可粘贴到交接、评审或操作记录 front matter 的主体行：已提交的路径用 `git`，未提交的改动用 `worktree`（摘要包含 `HEAD`，任何新提交都会使其过期），单个工件文件用 `sha256`。路径有未提交改动时 `git` 返回 `1` 并建议改用 `worktree`；越界、符号链接、缺失文件、被 Git 忽略的文件（其字节不进入摘要，请改用 `sha256`）、路径含 `#`（检查器会把它当作 fragment）或没有 Git 仓库时返回 `2`。像 `001`、`true`、`null` 这样会被 YAML 读成数字、布尔值或空值的文件名会自动加引号，输出总能被检查器原样读回。详见[字段参考](references/field-reference.md#subjects)。
 
-`archive <project-root> <task-id> [--dry-run]` 把 `work/active/<id>` 移到 `work/archive/<id>`，并只在协议记录中改写指向它的路径：`project/state.yaml`、每个活动任务的 `task.yaml`，以及这些任务引用的交接、评审和操作记录的 front matter；若 `active_task` 指向该任务，则改为 `null`。其他文件（工件、笔记、决策正文）保持原字节，绑定它们的摘要因此仍然有效；其中仍提到旧路径的文件会以 `WARNING` 列出。它从不暂存或提交。以下情况返回 `2` 且不做任何修改：任务不存在或目标已存在、符号链接、未提交改动、待改写文件未被 Git 跟踪（含被忽略的文件）、移动（包括新建的 `work/archive/<id>`）或改写会触及任一活动任务的 `protected_paths`、会使某个仍需校验的声明失效（包括已归档任务的 `sha256:` 声明）、会断开已归档记录的引用（按检查器的路径规则判断，`./work/active/…` 也算）、或记录不是 schema 3 / protocol 3.0。归档不得给 `check --full` 增加任何错误：无论归档前是否通过，归档后若出现新的错误，都会自动回滚并返回 `2`，列出新增的错误（归档前已有、只是随任务移到 `work/archive/` 的错误不算新增）。每次改写都是原子替换；中途失败会回滚并逐字节核对，无法完整回滚时返回 `3`，列出残留路径并保留原始字节备份。之后运行 `check --full`，再用它打印的 `git add` 命令只暂存归档改动并提交。详见[归档](references/continuity-kernel.md#archiving)。
+当前 Git 声明要求每个路径在指定提交和当前工作区中都对应普通文件。路径相对项目根目录，按文件名原样匹配。若 Git 因索引标志无法可靠观察文件变化，单文件可以改用 `sha256`。旧记录中带有通配字符的文件名需要重新核对验证范围。
+
+`archive <project-root> <task-id> [--dry-run]` 把 `work/active/<id>` 移到 `work/archive/<id>`，并只在协议记录中改写指向它的路径：`project/state.yaml`、每个活动任务的 `task.yaml`，以及这些任务引用的交接、评审和操作记录的 front matter；若 `active_task` 指向该任务，则改为 `null`。其他文件（工件、笔记、决策正文）保持原字节，绑定它们的摘要因此仍然有效；其中仍提到旧路径的文件会以 `WARNING` 列出。它不会更改项目索引或提交。以下情况返回 `2` 且不做任何修改：任务不存在或目标已存在、符号链接、源文件或待改写文件有未提交改动、未受 Git 跟踪或因索引标志无法核对、目标路径会被忽略、移动（包括新建的 `work/archive/<id>`）或改写会触及任一活动任务的 `protected_paths`、会使某个仍需校验的声明失效（包括已归档任务的 `sha256:` 声明）、会断开已归档记录的引用（按检查器的路径规则判断，`./work/active/…` 也算）、或记录不是 schema 3 / protocol 3.0。归档不得给 `check --full` 增加任何错误：无论归档前是否通过，归档后若出现新的错误，都会自动回滚并返回 `2`，列出新增的错误（归档前已有、只是随任务移到 `work/archive/` 的错误不算新增）。每次改写都是原子替换；中途失败会回滚并逐字节核对，无法完整回滚时返回 `3`，列出残留路径并保留原始字节备份。归档成功后运行 `check --full`，再按 `archive` 打印的路径核对并暂存本次改动。详见[归档](references/continuity-kernel.md#archiving)。
 
 模板名称：`agents`、`state`、`task`、`decisions`、`handoff`、`review`、`action`。规则名称见[协议索引](#protocol-reference)。模板保留待填写的占位符，不代表批准或执行成功；也可以直接打开[模板文件](references/continuity-kernel.md#record-templates)，不必运行命令。
 
@@ -371,6 +373,8 @@ updated: "2026-08-19"
 | `context_refs` | 恢复当前任务所需的本地上下文引用 |
 | `decision_refs` | 当前工作依赖的持久决策引用 |
 | `evidence_refs` | 需要长期保留、可复现的证据引用 |
+
+以下任务开关使用不带引号的 `true` 或 `false`，包括 `review_current`、`handoff_current`、`implementation_started`、`completion_claim`、`material_deviation` 和 `human_completion_reserved`。检查旧记录时，先确认真实意图，再修正类型并复核相应声明。`--full` 也会报告归档中的类型错误。
 
 可选字段（如 `completion_acceptance_ref`、`action_refs`、`effect_*`、`conformance_status`）、每个字段允许的取值以及检查器的具体规则，见[字段参考](references/field-reference.md)。
 
@@ -512,21 +516,24 @@ python3 "<skill-dir>/scripts/check_project_memory.py" "<project-root>" --full
 
 ### 归档已完成的任务
 
-任务完成、取消或被取代后，用 `archive` 把它移出工作集。它只是移动，不要求 `status: done`，也不代替完整检查：
+在 Git 项目中，预演和实际归档都会核对来源文件，并用独立的临时索引检查目标路径能否全部被 Git 收录。来源目录有未跟踪文件（含忽略文件），或目标路径会漏掉文件时，归档将在移动前停止。把私有资料留在任务目录之外，避免为通过检查而强制暂存。
+
+任务完成、取消或被取代后，用 `archive` 把它移出工作集。归档不要求 `status: done`，也不代表验收通过。先预演并查看 `MOVE`、`REWRITE`、`STATE` 和 `WARNING`。
 
 ```bash
 python3 "<skill-dir>/scripts/project_memory.py" archive "<project-root>" T-001-initial --dry-run
-python3 "<skill-dir>/scripts/project_memory.py" archive "<project-root>" T-001-initial
-python3 "<skill-dir>/scripts/project_memory.py" check "<project-root>" --full
-git -C "<project-root>" add -A -- work/active/T-001-initial work/archive/T-001-initial project/state.yaml
-git -C "<project-root>" diff --cached --name-only
-git -C "<project-root>" commit -m "Archive T-001-initial"
 ```
 
-1. 先用 `--dry-run` 查看 `MOVE`、`REWRITE`、`STATE` 计划和 `WARNING`，此时不会改动任何文件；
-2. 再执行归档：任务目录移到 `work/archive/`，协议记录中指向它的路径被改写，若 `active_task` 指向该任务则改为 `null`；
-3. 归档后会自动复查 `check --full`。归档前后都通过时显示 `check --full still passes`。原有错误全部消失时显示 `check --full now passes`。若仍有错误，命令会报告复查时剩余的错误数。出现新错误时会回滚归档。
-4. 只暂存归档本身的改动：直接运行 `archive` 最后打印的 `git add -A -- …` 命令，它只包含被移动的任务目录和 `REWRITE` 行列出的其他路径（上例假设只改写了 `project/state.yaml`）。不要整目录暂存 `work/` 或 `project/`，以免把他人未提交的改动一起提交；提交前用 `git diff --cached --name-only` 确认索引中没有其他路径。`archive` 从不暂存或提交；任务目录或待改写文件有未提交改动时，它会拒绝执行。
+确认计划中的文件都属于本次任务后，执行归档并复查。
+
+```bash
+python3 "<skill-dir>/scripts/project_memory.py" archive "<project-root>" T-001-initial &&
+  python3 "<skill-dir>/scripts/project_memory.py" check "<project-root>" --full
+```
+
+归档会自动比较前后两次全检。原本通过时显示 `check --full still passes`。原有错误全部消失时显示 `check --full now passes`。若仍有错误，命令会报告复查时剩余的错误数。出现新错误时会回滚归档。
+
+归档成功后，核对它打印的 `git --literal-pathspecs add` 命令中的路径，只暂存本次改动。预演仅检查当时的文件范围，后续并发写入、内容过滤器和磁盘错误仍可能影响实际暂存。若暂存失败，先检查索引。即使暂存成功，也要用 `git diff --cached --name-status` 确认新增、删除和改写的文件完整且没有无关内容，再提交。
 
 ### 并行执行环境：Git 原生协作
 
