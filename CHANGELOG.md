@@ -6,6 +6,7 @@
 
 - 自定义 `AGENTS.md` 仍需人工合并。初始化预演会在其他前置检查通过后列出保留文件和缺失文件，并提示如何核对模板。预演和实际初始化仍返回 `2`，不会改写项目。
 - 离线 Memory Eval 增加自定义入口保护及独立 Git 克隆的任务与决策恢复检查。补测自动维护段、手写规则、其他任务保护和缺失引用。
+- 增加[多轮产品决定复核方法](README.md#多轮交接时复核产品决定)和[五轮合成实验](evaluation/benchmark.md#continuity)，覆盖决定替代、原文缺失、同级冲突和裁决后的恢复。
 - 增加[跨工具只读接手示例](README.md#换工具接手时先做只读核对)和[交付可靠性实验](evaluation/benchmark.md#delivery)，支持检查合成任务的最终答复、证据和风险，并离线复算配对结果。
 - 发布[短入口](evaluation/benchmark.md#recovery-pilot)和[跨工具按需读取](evaluation/benchmark.md#routing)的合成样本、评分方法与结果。正式入口和记录格式保持不变。
 
