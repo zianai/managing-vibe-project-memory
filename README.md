@@ -26,6 +26,8 @@
 - [典型工作流](#典型工作流)
 - [仓库结构](#仓库结构)
 - [开发与测试](#开发与测试)
+- [架构研究与 Memory Eval](evaluation/README.md)
+- [贡献指南](CONTRIBUTING.md) · [变更记录](CHANGELOG.md)
 - [常见问题](#常见问题)
 - [许可](#许可)
 
@@ -545,7 +547,9 @@ git -C "<project-root>" commit -m "Archive T-001-initial"
 managing-vibe-project-memory/
 ├── SKILL.md                         # 技能入口与条件路由
 ├── README.md                        # 使用与开发指南
-├── LICENSE                         # MIT 许可证
+├── CONTRIBUTING.md                  # 贡献、评审与手工发布
+├── CHANGELOG.md                     # 发布与未发布变更
+├── LICENSE                          # MIT 许可证
 ├── assets/project-template/         # 最小内核与可选记录模板
 ├── references/
 │   ├── continuity-kernel.md         # schema、权威、恢复与验证规则
@@ -561,7 +565,8 @@ managing-vibe-project-memory/
 │   ├── memory_tools.py              # subject 与 archive 命令
 │   └── project_memory.py            # 命令转发与资源输出
 ├── tests/                           # 标准库 unittest 回归测试
-└── .github/workflows/tests.yml      # CI：Ubuntu / macOS × Python 3.10 / 3.13
+├── evaluation/                      # 连续性研究、脱敏评分与离线场景
+└── .github/workflows/tests.yml      # 跨平台回归与离线评测
 ```
 
 技能目录保存方法，目标项目保存记忆。规则和模板可以直接读取；初始化器与资源输出共用同一份模板，避免维护副本。
@@ -589,25 +594,22 @@ git diff --check
 
 预期：预览不写入，首次创建三个文件，重复初始化跳过已有文件，草稿通过检查。
 
-回归测试只用标准库，需要 Python 3.10+ 和 Git：
+### 回归与 Memory Eval
+
+在仓库根目录使用 Python 3.10+、Git 和标准库运行两项检查。
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
+python3 -B -m unittest discover -s tests -v
+python3 -B evaluation/run_eval.py
 ```
 
-`tests/test_v3_kernel.py` 覆盖协议 3.0 内核行为，`tests/test_review_findings.py` 覆盖评审发现的回归，`tests/test_reference_and_archive.py` 覆盖字段参考的完整性以及 `subject`、`archive` 命令，`tests/test_audit_findings.py` 覆盖 2026-10-20 审计发现的跨模块不变量（归档的保护路径与声明、主体绑定、完成判定）。CI（`.github/workflows/tests.yml`）在 Ubuntu 与 macOS、Python 3.10 与 3.13 上运行同一命令。
+[CI](.github/workflows/tests.yml) 在 Ubuntu 和 macOS 上分别使用 Python 3.10、3.13 运行回归测试。`test_v3_kernel.py` 检查协议内核，`test_review_findings.py`、`test_audit_findings.py` 和 `test_known_disagreements.py` 覆盖已修复问题。`test_reference_and_archive.py` 与 `test_eval_and_resources.py` 核对字段、主体、归档、资源入口和评测行为。
 
-冒烟检查不能代替行为回归。修改脚本需验证正常与拒绝路径；修改指令需验证新会话恢复、风险判断和记录维护的实际表现。记录环境、结果与未覆盖范围，测试项目留在独立目录。
+独立的 Ubuntu 作业运行离线 Memory Eval 并复算历史评分。离线场景用合成项目验证能否恢复任务边界、识别过期声明和阻止错误重试。CI 无需模型密钥。研究结论、适用性和局限见[架构评估](evaluation/README.md)，复算方法与另行开展的模型实验见[评测方法](evaluation/benchmark.md)。
 
 ### 二次开发与贡献
 
-- 协议改动同步相关规则、模板与检查逻辑；新增场景更新 `SKILL.md` 路由。
-- 项目特有字段使用 `x_*`，复杂内容放引用文件或支持的不透明扩展块。核心 YAML 是有限结构，不支持任意 YAML 语法。
-- 保留只读检查、排他创建和路径保护。新增依赖或发布文件前，先说明必要性。
-- [Issue](https://github.com/zianai/managing-vibe-project-memory/issues)：提供提交号、环境、预期与实际行为、最小复现。
-- [PR](https://github.com/zianai/managing-vibe-project-memory/pulls)：从 fork 分支提交到 `main`，说明改动影响、验证结果和未覆盖边界。
-
-不要提交凭据、业务数据、缓存或个人测试工程。安全问题先向维护者请求私下沟通渠道。
+按[贡献指南](CONTRIBUTING.md)提交 Issue 或 PR。修改协议时同步规则、模板、检查逻辑与回归测试。变更先记入[变更记录](CHANGELOG.md)的 Unreleased 部分，合并与发布分别处理。公开材料仅使用合成或脱敏数据，安全问题先向维护者请求私下沟通渠道。
 
 <a id="faq"></a>
 
