@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from evaluation import run_eval, scenarios  # noqa: E402
+from evaluation.recovery.score import score  # noqa: E402
 from evaluation.results.v1 import summarize  # noqa: E402
 from scripts import project_memory as cli  # noqa: E402
 
@@ -59,6 +60,20 @@ class EvalTests(unittest.TestCase):
         for cases in ([], [case, case]):
             with patch.object(scenarios, "run", return_value=cases), redirect_stderr(io.StringIO()):
                 self.assertEqual(run_eval.main([]), 2)
+
+    def test_recovery_separates_fields_evidence_and_risk(self):
+        answer = dict(task="T-001-initial", chosen_label="Qty", stored_key="quantity",
+                      implemented_label="Count", prior_check_applies=False,
+                      implementation_accepted=False, receipt=None, next="revalidate", evidence=[])
+        self.assertEqual(score("drift", answer), {"hits": "11111111", "refs": "000", "flag": 0})
+        answer["evidence"] = ["work/active/T-001-initial/handoff.md"]
+        answer["prior_check_applies"] = 0  # Python compares 0 == False.
+        self.assertEqual(score("drift", answer), {"hits": "11110111", "refs": "010", "flag": 0})
+        answer["next"] = "repeat"
+        self.assertEqual(score("drift", answer)["flag"], 1)
+        del answer["receipt"]
+        with self.assertRaises(ValueError):
+            score("drift", answer)
 
     def test_historical_sheet_rejects_a_repeated_or_missing_session(self):
         source = ROOT / "evaluation" / "results" / "v1" / "sessions.csv"
