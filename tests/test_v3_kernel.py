@@ -1640,6 +1640,41 @@ updated: 2026-08-19
             (project / "project/state.yaml").write_text("schema_version: 2\n", encoding="utf-8")
             assert_blocked("existing state authority is incompatible")
 
+    def test_unsearchable_record_parent_never_yields_manual_guidance(self) -> None:
+        for protected in ("state", "focus", "other"):
+            with self.subTest(protected=protected), tempfile.TemporaryDirectory() as tmp:
+                project = Path(tmp)
+                task_dir = write_v3_project(project)
+                if protected == "other":
+                    task_dir = write_v3_project(project, task_id="T-002-other", active_task="T-001-initial")
+                record = task_dir / "task.yaml"
+                if protected == "state":
+                    record = project / "project/state.yaml"
+                    record.write_text("schema_version: 2\n", encoding="utf-8")
+                else:
+                    record.write_text(
+                        record.read_text(encoding="utf-8").replace("protected_paths: []", "protected_paths: [AGENTS.md]"),
+                        encoding="utf-8",
+                    )
+                before = project_snapshot(project)
+                mode = record.parent.stat().st_mode
+                try:
+                    record.parent.chmod(0)
+                    try:
+                        record.stat()
+                    except PermissionError:
+                        pass
+                    else:
+                        self.skipTest("current user can traverse mode 000 directories")
+                    result = run_script(INIT_SCRIPT, str(project), "--dry-run")
+                finally:
+                    record.parent.chmod(mode)
+                self.assertEqual(project_snapshot(project), before)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("cannot inspect", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
     def test_custom_agents_preview_checks_other_task_protection_when_nothing_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp)

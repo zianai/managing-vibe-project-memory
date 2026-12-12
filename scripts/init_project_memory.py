@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import sys
 from datetime import date
 from pathlib import Path
@@ -21,6 +22,14 @@ DEFAULT_TASK_ID = "T-001-initial"
 TASK_ID_RE = re.compile(
     r"^T-(?:[A-Z][A-Z0-9]{1,11}-\d{3}|\d{3})-[a-z0-9]+(?:-[a-z0-9]+)*$"
 )
+
+
+def existing_mode(path: Path) -> int | None:
+    """Only ENOENT means absent. Path.exists can also suppress access errors."""
+    try:
+        return path.lstat().st_mode
+    except FileNotFoundError:
+        return None
 
 
 def planned_output_conflict(
@@ -58,15 +67,16 @@ def incompatible_existing_authority(
         except OSError as exc:
             return f"cannot inspect work/active for protected paths: {exc}"
         for child in children:
-            if child == task_path.parent or not child.is_dir():
+            if child == task_path.parent or not stat.S_ISDIR(child.lstat().st_mode):
                 continue
             other = child / "task.yaml"
-            if TASK_ID_RE.fullmatch(child.name) or other.exists():
+            if TASK_ID_RE.fullmatch(child.name) or existing_mode(other) is not None:
                 authorities.append(("task", other))
     for kind, path in authorities:
-        if path in (state_path, task_path) and not path.exists():
+        mode = existing_mode(path)
+        if mode is None and path in (state_path, task_path):
             continue
-        if path.is_symlink() or not path.is_file():
+        if mode is None or not stat.S_ISREG(mode):
             return f"missing regular {kind} authority: {path.relative_to(project_root)}"
         try:
             record = load_flat_yaml(path)
@@ -135,7 +145,7 @@ def incompatible_existing_authority(
                     f"existing state active_task '{active_task or 'null'}' conflicts with initialization task '{task_id}'"
                 )
     archived = project_root / "work" / "archive" / task_id
-    if archived.exists() or archived.is_symlink():
+    if existing_mode(archived) is not None:
         return f"task id already exists in work/archive: {task_id}"
     return None
 
@@ -339,19 +349,26 @@ def initialize(
         generated.update(milestone_files(today))
 
     targets = [*sources, *generated]
+    missing_targets = []
     for relative in targets:
-        reason = unsafe_target_reason(project_root, relative)
-        if reason:
-            print(f"ERROR unsafe initialization target {relative}: {reason}", file=sys.stderr)
+        try:
+            reason = unsafe_target_reason(project_root, relative)
+            if reason:
+                print(f"ERROR unsafe initialization target {relative}: {reason}", file=sys.stderr)
+                return 2
+            mode = existing_mode(project_root / relative)
+        except OSError as exc:
+            print(f"ERROR cannot inspect initialization target {relative}: {exc}", file=sys.stderr)
             return 2
-        target = project_root / relative
-        if target.exists() and not target.is_file():
+        if mode is None:
+            missing_targets.append(relative)
+        elif not stat.S_ISREG(mode):
             print(f"ERROR initialization target must be a file: {relative}", file=sys.stderr)
             return 2
 
     manual_merge = False
     agents_path = project_root / "AGENTS.md"
-    if agents_path.is_file():
+    if Path("AGENTS.md") not in missing_targets:
         try:
             existing_agents = agents_path.read_bytes()
             expected_agents = sources[Path("AGENTS.md")].read_bytes()
@@ -367,10 +384,14 @@ def initialize(
             if not dry_run:
                 return 2
 
-    planned_outputs = tuple(relative for relative in targets if not (project_root / relative).exists())
+    planned_outputs = tuple(missing_targets)
     # A manual preview suggests editing AGENTS.md even when every file already exists.
     protection_targets = (*planned_outputs, Path("AGENTS.md")) if manual_merge else planned_outputs
-    incompatibility = incompatible_existing_authority(project_root, task_id, protection_targets)
+    try:
+        incompatibility = incompatible_existing_authority(project_root, task_id, protection_targets)
+    except OSError as exc:
+        print(f"ERROR cannot inspect existing authority: {exc}", file=sys.stderr)
+        return 2
     if incompatibility:
         print(f"ERROR {incompatibility}", file=sys.stderr)
         return 2
