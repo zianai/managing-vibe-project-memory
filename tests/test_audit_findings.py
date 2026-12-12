@@ -201,6 +201,48 @@ class ArchiveGitOwnershipTest(AuditArchiveCase):
         self.commit("already tracked at source, ignored at the new path")
         self.assertArchiveRefusedWithoutWrites("cannot stage")
 
+    def test_refuses_destination_ignored_by_index_only_rule_in_sparse_checkout(self) -> None:
+        self.finished_task_with_records()
+        ignore = self.project / ".gitignore"
+        ignore.write_text(f"{ARCHIVED_TASK}/decisions.md\n", encoding="utf-8")
+        self.commit("archive ignore rule")
+        self.git("sparse-checkout", "set", "--no-cone", "/*", "!/.gitignore")
+        self.assertFalse(ignore.exists())
+        self.assertEqual(self.git("ls-files", "-v", ".gitignore"), "S .gitignore")
+        self.assertArchiveRefusedWithoutWrites("cannot stage")
+
+    def test_refuses_moved_ignore_rule_with_a_case_alias(self) -> None:
+        self.finished_task_with_records()
+        self.commit("tracked decision")
+        ignore = self.task_dir / ".GITIGNORE"
+        ignore.write_text("decisions.md\n", encoding="utf-8")
+        alias = self.task_dir / ".gitignore"
+        if not alias.exists() or not alias.samefile(ignore):
+            self.skipTest("requires a case-insensitive filesystem")
+        self.commit("ignore the decision at its new path")
+        self.assertArchiveRefusedWithoutWrites("cannot stage")
+
+    def test_refuses_destination_below_a_gitlink(self) -> None:
+        self.finished_task_with_records()
+        head = self.commit("base")
+        (self.project / "work/archive").mkdir()
+        self.git("update-index", "--add", "--cacheinfo", "160000", head, "work/archive")
+        self.git("commit", "-qm", "archive parent is a gitlink")
+        self.assertArchiveRefusedWithoutWrites("cannot stage")
+
+    def test_guard_archive_accepts_a_case_alias_of_the_project_root(self) -> None:
+        alias = self.project.with_name(self.project.name.upper())
+        if not alias.exists() or not alias.samefile(self.project):
+            self.skipTest("requires a case-insensitive filesystem")
+        self.finished_task_with_records()
+        self.commit("base")
+        before = tree_snapshot(self.project)
+        self.assertPasses(project_memory("archive", alias, TASK_ID, "--dry-run"))
+        self.assertEqual(tree_snapshot(self.project), before)
+        self.assertPasses(project_memory("archive", alias, TASK_ID))
+        self.assertTrue((self.project / ARCHIVED_TASK / "decisions.md").is_file())
+        self.assertPasses(self.check("--full"))
+
     def test_ignored_untracked_file_is_never_rewritten(self) -> None:
         note = self.project / "project" / "private.md"
         note.write_text(f"Untracked note about {ACTIVE_TASK}/task.yaml\n", encoding="utf-8")

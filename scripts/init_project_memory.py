@@ -11,7 +11,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from check_project_memory import v3_core_placeholder, v3_protected_paths
+from check_project_memory import v3_core_placeholder, v3_protected_paths, v3_protection_covers
 from flat_yaml import load_flat_yaml, unquoted_integer_hint
 
 
@@ -35,7 +35,7 @@ def planned_output_conflict(
     if errors:
         return errors[0]
     for value, candidate in paths:
-        if any(output.is_relative_to(candidate) for output in planned_outputs):
+        if any(v3_protection_covers(project_root, candidate, output) for output in planned_outputs):
             return f"planned initialization output is protected by '{value}' in {label}; manual merge is required"
     return None
 

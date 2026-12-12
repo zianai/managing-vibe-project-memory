@@ -410,11 +410,11 @@ class InitializerProtectionTest(ProjectCase):
         self.other.mkdir()
         self.record = self.other / "task.yaml"
 
-    def assertRefusedWithoutWrites(self, reason: str) -> None:
-        def snapshot():
-            return {p: p.read_bytes() if p.is_file() else None for p in self.project.rglob("*")}
+    def snapshot(self) -> dict[Path, bytes | None]:
+        return {p: p.read_bytes() if p.is_file() else None for p in self.project.rglob("*")}
 
-        before = snapshot()
+    def assertRefusedWithoutWrites(self, reason: str) -> None:
+        before = self.snapshot()
         for flags in (("--dry-run",), ()):
             result = run_script(
                 INIT_SCRIPT, self.project, "--adapter", "codex", "--adapter", "claude", "--with-milestones", *flags
@@ -423,7 +423,44 @@ class InitializerProtectionTest(ProjectCase):
             self.assertIn(reason, result.stderr)
             self.assertIn(self.other.name, result.stderr)
             self.assertNotIn("CREATE ", result.stdout)
-            self.assertEqual(snapshot(), before)
+            self.assertEqual(self.snapshot(), before)
+
+    def assertCaseProtection(self, protected: str, target: str, command: str, *args: str) -> None:
+        self.record.write_text(render_task(id=self.other.name, protected_paths=f"[{protected}]"), encoding="utf-8")
+        self.assertPasses(self.check("--full"))
+        alias = self.project / "project/STATE.yaml"
+        insensitive = alias.exists() and alias.samefile(self.project / "project/state.yaml")
+        before = self.snapshot()
+        for flags in (("--dry-run",), ()):
+            with self.subTest(flags=flags):
+                result = run_script(SKILL_ROOT / "scripts/project_memory.py", command, self.project, *args, *flags)
+                if insensitive:
+                    self.assertEqual(result.returncode, 2, output(result))
+                    self.assertIn(self.other.name, result.stderr)
+                    self.assertIn(protected, result.stderr)
+                else:
+                    self.assertPasses(result)
+                if insensitive or flags:
+                    self.assertEqual(self.snapshot(), before)
+                else:
+                    path = self.project / target
+                    self.assertNotEqual(path.read_bytes(), before.get(path))
+                    self.assertFalse((self.project / protected).exists())
+
+    def test_case_of_planned_adapter(self) -> None:
+        self.assertCaseProtection("claude.md", "CLAUDE.md", "init", "--adapter", "claude")
+
+    def test_case_of_planned_milestone_directory(self) -> None:
+        self.assertCaseProtection("MILESTONES/m01/", "milestones/M01/brief.md", "init", "--with-milestones")
+
+    def test_case_of_existing_state_rewrite(self) -> None:
+        self.assertCaseProtection("project/STATE.yaml", "project/state.yaml", "archive", TASK_ID)
+
+    def test_case_of_existing_state_directory(self) -> None:
+        self.assertCaseProtection("PROJECT/", "project/state.yaml", "archive", TASK_ID)
+
+    def test_case_of_planned_archive_directory(self) -> None:
+        self.assertCaseProtection("work/ARCHIVE/", f"{ARCHIVED_TASK}/task.yaml", "archive", TASK_ID)
 
     def test_other_task_protects_file_and_directory_before_any_create(self) -> None:
         for paths in ("[CLAUDE.md]", "[./milestones/M01/]"):

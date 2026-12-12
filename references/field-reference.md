@@ -230,6 +230,11 @@ or null, so its output always reads back unchanged.
 For current Git and worktree claims, path names are literal and relative to
 the project root, including when that root is a subdirectory of a repository.
 An index entry marked assume-unchanged or skip-worktree can hide changes.
+Each existing file in a worktree claim must be visible to the same Git
+repository as tracked or untracked. A staged deletion can still be verified
+against HEAD. Use the indexed spelling for tracked files. A precomposed Git
+name may match a decomposed name only when both identify the same file.
+For an independent nested repository, generate the claim from that project.
 Use a single-file `sha256:` claim if Git cannot reliably observe the file.
 Recompute any current digest previously created with a name that Git
 could have treated as a pattern. The historical rules below still apply.

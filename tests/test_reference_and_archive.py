@@ -168,6 +168,21 @@ class SubjectCommandTest(ProjectCase):
     def subject(self, *args: str) -> subprocess.CompletedProcess[str]:
         return project_memory("subject", self.project, *args)
 
+    def write_current_review(self, lines: str) -> None:
+        (self.task_dir / "review.md").write_text(
+            f"---\ntask_ref: {ACTIVE_TASK}/task.yaml\n{lines.rstrip()}\n"
+            "mode: fresh_context\nactor_modified_subject: false\nverdict: passed\naction_refs: []\n---\n"
+            "No issues found in the reviewed files.\n",
+            encoding="utf-8",
+        )
+        self.write_task(render_task(review_ref=f"{ACTIVE_TASK}/review.md", review_current="true"))
+
+    def assert_stale_worktree_review(self, lines: str) -> None:
+        for kind in ("worktree", "patch"):
+            with self.subTest(kind=kind):
+                self.write_current_review(lines.replace("worktree:", f"{kind}:"))
+                self.assertFailsWith(self.check("--full"), "subject")
+
     def test_worktree_subject_round_trips_through_the_checker(self) -> None:
         (self.project / "src" / "app.py").write_text('print("v2, uncommitted")\n', encoding="utf-8")
         before = tree_snapshot(self.project)
@@ -182,16 +197,70 @@ class SubjectCommandTest(ProjectCase):
         self.assertRegex(subject, r"^worktree:[0-9a-f]{64}$")
         self.assertIn("subject_paths: [src/app.py]", result.stdout)
 
-        review = review_record(sha="0" * 40, subject_paths=["src/app.py"], mode="fresh_context", action_refs=[])
-        review = review.replace(f'subject: "git:{"0" * 40}"', f'subject: "{subject}"')
-        (self.task_dir / "review.md").write_text(review, encoding="utf-8")
-        self.write_task(render_task(review_ref=f"{ACTIVE_TASK}/review.md", review_current="true"))
+        self.write_current_review(result.stdout)
         self.assertPasses(self.check())
 
         (self.project / "src" / "app.py").write_text('print("v3")\n', encoding="utf-8")
         stale = self.check()
         self.assertFailsWith(stale, "stale")
         self.assertIn("project_memory.py subject", stale.stdout)
+
+    def test_worktree_covers_untracked_files_and_both_kinds_of_deletion(self) -> None:
+        (self.project / "src/app.py").unlink()
+        self.git("rm", "deploy/payload.txt")
+        new = self.project / "src/new.py"
+        new.write_text("before", encoding="utf-8")
+        for path in ("src/new.py", "src/app.py", "deploy/payload.txt"):
+            with self.subTest(path=path):
+                self.assertPasses(self.subject("worktree", path))
+        mixed = self.subject("worktree", "AGENTS.md", "src/app.py", "deploy/payload.txt", "src/new.py")
+        self.assertPasses(mixed)
+        self.write_current_review(mixed.stdout)
+        self.assertPasses(self.check("--full"))
+        new.write_text("after", encoding="utf-8")
+        self.assert_stale_worktree_review(mixed.stdout)
+
+    def test_worktree_cannot_omit_an_independent_repository_from_mixed_paths(self) -> None:
+        self.git("init", "-q", "sub")
+        nested = self.project / "sub/src.txt"
+        nested.write_text("before", encoding="utf-8")
+        self.git("-C", "sub", "add", "src.txt")
+        self.git(
+            "-C", "sub", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "inner",
+        )
+        # The old digest silently covered only the visible path.
+        visible = self.subject("worktree", "src/app.py")
+        self.assertPasses(visible)
+        nested.write_text("after", encoding="utf-8")
+        self.assert_stale_worktree_review(visible.stdout.replace("src/app.py", "src/app.py, sub/src.txt"))
+        for paths in (("sub/src.txt",), ("src/app.py", "sub/src.txt")):
+            with self.subTest(paths=paths):
+                assert_refused(self, self.subject("worktree", *paths), "sha256")
+
+    def test_worktree_cannot_hide_edits_with_a_trailing_slash(self) -> None:
+        result = self.subject("worktree", "src/app.py")
+        self.assertPasses(result)
+        (self.project / "src/app.py").write_text("changed", encoding="utf-8")
+        self.assert_stale_worktree_review(result.stdout.replace("src/app.py", "src/app.py/"))
+
+    def test_worktree_case_alias_must_be_refused_or_cover_the_actual_file(self) -> None:
+        alias = "SRC/APP.PY"
+        if not (self.project / alias).exists():
+            self.skipTest("case-sensitive filesystem")
+        result = self.subject("worktree", alias)
+        if result.returncode:
+            self.assertIn(result.returncode, (1, 2), output(result))
+            self.assertNotIn("Traceback", result.stderr)
+            original = self.subject("worktree", "src/app.py")
+            self.assertPasses(original)
+            lines = original.stdout.replace("src/app.py", alias)
+        else:
+            lines = result.stdout
+            self.write_current_review(lines)
+            self.assertPasses(self.check("--full"))
+        (self.project / "src/app.py").write_text("changed", encoding="utf-8")
+        self.assert_stale_worktree_review(lines)
 
     def test_git_subject_names_head_for_clean_paths(self) -> None:
         result = self.subject("git", "src/app.py")
@@ -201,10 +270,37 @@ class SubjectCommandTest(ProjectCase):
         self.assertEqual(match.group(1), f"git:{self.base}")
         self.assertIn("subject_paths: [src/app.py]", result.stdout)
 
-    def write_git_review(self, sha: str, *paths: str) -> None:
+    def write_git_review(self, sha: str, *paths: str, filename: str = "review.md") -> None:
         record = review_record(sha=sha, subject_paths=list(paths), mode="fresh_context", action_refs=[])
-        (self.task_dir / "review.md").write_text(record, encoding="utf-8")
-        self.write_task(render_task(review_ref=f"{ACTIVE_TASK}/review.md", review_current="true"))
+        (self.task_dir / filename).write_text(record, encoding="utf-8")
+        self.write_task(render_task(review_ref=f"{ACTIVE_TASK}/{filename}", review_current="true"))
+
+    def test_decomposed_git_claim_and_archive_respect_filesystem_spelling(self) -> None:
+        nfd = f"{ACTIVE_TASK}/cafe\u0301.md"
+        nfc = f"{ACTIVE_TASK}/caf\u00e9.md"
+        (self.project / nfd).write_text("first", encoding="utf-8")
+        distinct = not (self.project / nfc).exists()
+        if distinct:
+            (self.project / nfc).write_text("second", encoding="utf-8")
+        else:
+            self.git("config", "core.precomposeunicode", "true")
+        sha = self.commit("Unicode paths")
+        # Older versions printed the requested NFD spelling even when Git indexed NFC.
+        review = "re\u0301view.md"  # Archive must also rewrite this record's task_ref.
+        self.write_git_review(sha, f'"{nfd}"', filename=review)
+        self.commit("review")
+        for kind in ("git", "worktree"):
+            with self.subTest(operation=kind):
+                self.assertPasses(self.subject(kind, nfd))
+        with self.subTest(operation="check"):
+            self.assertPasses(self.check("--full"))
+        with self.subTest(operation="archive"):
+            self.assertPasses(project_memory("archive", self.project, TASK_ID, "--dry-run"))
+        (self.project / nfc).write_text("changed", encoding="utf-8")
+        if distinct:
+            self.assertPasses(self.check("--full"))
+            self.write_git_review(sha, f'"{nfc}"', filename=review)
+        self.assertFailsWith(self.check("--full"), "stale")
 
     def test_current_git_claim_must_cover_every_file_in_the_commit(self) -> None:
         (self.project / ".gitignore").write_text("local.txt\n", encoding="utf-8")

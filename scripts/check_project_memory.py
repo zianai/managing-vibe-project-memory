@@ -10,10 +10,11 @@ import os
 import re
 import struct
 import subprocess
+import unicodedata
 import zlib
 from datetime import datetime, time
 from html.parser import HTMLParser
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 
 from flat_yaml import load_flat_yaml, parse_flat_yaml_text, unquoted_integer_hint
@@ -734,6 +735,41 @@ def v3_protected_paths(
     return paths
 
 
+def v3_protection_covers(project_root: Path, protected: PurePath, path: PurePath) -> bool:
+    """Compare an output's prefix with a protection, including names not yet created."""
+    if len(path.parts) < len(protected.parts):
+        return False
+    parent = project_root
+    for expected, actual in zip(protected.parts, path.parts):
+        if expected != actual:
+            left, right = parent / expected, parent / actual
+            left_exists, right_exists = left.exists(), right.exists()
+            if left_exists or right_exists:
+                if not (left_exists and right_exists and left.samefile(right)):
+                    return False
+            elif expected.casefold() != actual.casefold() or not directory_ignores_case(parent, project_root):
+                return False
+        parent /= actual
+    return True
+
+
+def directory_ignores_case(directory: Path, project_root: Path) -> bool:
+    """Probe existing directory entries without creating a file, even during dry-run."""
+    while directory.is_relative_to(project_root):
+        if directory.is_dir():
+            for entry in directory.iterdir():
+                if entry.name.isascii() and entry.name.swapcase() != entry.name:
+                    alias = entry.with_name(entry.name.swapcase())
+                    try:
+                        return os.path.samestat(entry.lstat(), alias.lstat())
+                    except FileNotFoundError:
+                        return False
+        if directory == project_root:
+            break
+        directory = directory.parent
+    return True  # No usable example. Keep a potential protection in force.
+
+
 def v3_git_head(project_root: Path) -> str | None:
     result = run_git(project_root, "rev-parse", "HEAD")
     if result.returncode != 0:
@@ -781,6 +817,24 @@ def v3_visible_git_paths(project_root: Path, paths: list[str]) -> set[str] | Non
     return {os.fsdecode(line[2:]) for line in entries if line}
 
 
+def v3_git_paths_match(root: Path, expected: set[str], observed: set[str]) -> bool:
+    """Account for Git precomposition only for one-to-one filesystem aliases."""
+    if expected == observed:
+        return True
+    extra = observed - expected
+    for name in expected - observed:
+        composed = unicodedata.normalize("NFC", name)
+        if composed not in extra:
+            return False
+        try:
+            if not (root / name).samefile(root / composed):
+                return False
+        except OSError:
+            return False
+        extra.remove(composed)
+    return not extra
+
+
 def v3_git_scope_error(project_root: Path, commit: str, paths: list[str]) -> str | None:
     """Use the same coverage and freshness rules when printing and checking a current claim."""
     for path in paths:
@@ -793,8 +847,9 @@ def v3_git_scope_error(project_root: Path, commit: str, paths: list[str]) -> str
             return f"subject path must be a regular file in the worktree: {path}"
 
     # A clean status alone is inconclusive for skipped or assume-unchanged entries.
-    if v3_visible_git_paths(project_root, paths) != set(paths):
-        return "declared paths must be tracked without assume-unchanged or skip-worktree flags"
+    tracked = v3_visible_git_paths(project_root, paths)
+    if tracked is None or not v3_git_paths_match(project_root, set(paths), tracked):
+        return "declared paths must be tracked by their exact names without assume-unchanged or skip-worktree flags"
     diff = run_git(project_root, "--literal-pathspecs", "diff", "--quiet", commit, "--", *paths)
     if diff.returncode or v3_git_status(project_root, *paths) != b"":
         return "declared paths differ from the commit or are not clean"
@@ -810,7 +865,10 @@ def v3_worktree_digest(project_root: Path, subject_paths: list[str]) -> str | No
     head = v3_git_head(project_root)
     if head is None:
         return None
-    if not subject_paths or v3_visible_git_paths(project_root, subject_paths) is None:
+    if not subject_paths:
+        return None
+    tracked = v3_visible_git_paths(project_root, subject_paths)
+    if tracked is None:
         return None
     status = v3_git_status(project_root, *subject_paths)
     diff = run_git(project_root, "--literal-pathspecs", "diff", "--binary", "HEAD", "--", *subject_paths)
@@ -835,7 +893,17 @@ def v3_worktree_digest(project_root: Path, subject_paths: list[str]) -> str | No
     )
     if untracked.returncode != 0:
         return None
-    for raw_name in sorted(name for name in untracked.stdout.split(b"\0") if name):
+    others = sorted(name for name in untracked.stdout.split(b"\0") if name)
+    # Git can silently omit a nested repository or an incorrectly cased path.
+    # A staged deletion has left the index but is still covered by the HEAD diff.
+    visible = tracked | {os.fsdecode(name) for name in others}
+    expected = set(subject_paths)
+    for name in expected - visible:
+        if not (project_root / name).exists() and v3_git_regular_file(project_root, head, name):
+            expected.remove(name)
+    if not v3_git_paths_match(project_root, expected, visible):
+        return None
+    for raw_name in others:
         digest.update(b"\0path\0")
         digest.update(raw_name)
         path = project_root / raw_name.decode("utf-8", errors="surrogateescape")
@@ -888,7 +956,7 @@ def v3_validate_subject(
             require_file=False,
         )
         if target is not None:
-            path_targets.append((path, target))
+            path_targets.append((target.relative_to(project_root).as_posix(), target))
     if value.startswith("git:") or GIT_COMMIT_RE.fullmatch(value):
         expected = value.removeprefix("git:")
         if not paths:
@@ -911,7 +979,7 @@ def v3_validate_subject(
             return
         if len(path_targets) != len(paths):
             return  # The reference resolver already reported the invalid paths.
-        names = [target.relative_to(project_root).as_posix() for _, target in path_targets]
+        names = [name for name, _ in path_targets]
         problem = v3_git_scope_error(project_root, expected, names)
         if exists.returncode != 0 or problem:
             errors.append(
@@ -929,6 +997,9 @@ def v3_validate_subject(
         if any("#" in path for path in paths):
             errors.append(f"{label}: worktree subject_paths must name literal files without #fragments")
             return
+        if len(path_targets) != len(paths):
+            return
+        names = [name for name, _ in path_targets]
         head = v3_git_head(project_root)
         for path, target in path_targets:
             head_is_file = head is not None and v3_git_regular_file(project_root, head, path)
@@ -937,7 +1008,7 @@ def v3_validate_subject(
                 errors.append(f"{label}: subject path must be a regular file: {path}")
             if not current_is_file and not head_is_file:
                 errors.append(f"{label}: subject path never identifies a regular file in the worktree or HEAD: {path}")
-        ignored = v3_git_ignored(project_root, paths) if paths else []
+        ignored = v3_git_ignored(project_root, names) if names else []
         if ignored is None:
             errors.append(f"{label}: cannot check Git ignore rules for subject_paths")
             return
@@ -947,7 +1018,7 @@ def v3_validate_subject(
                 f"{', '.join(ignored)}; use a sha256 subject for a single file"
             )
             return
-        actual = v3_worktree_digest(project_root, paths)
+        actual = v3_worktree_digest(project_root, names)
         if not SHA256_RE.fullmatch(expected) or actual != expected:
             errors.append(
                 f"{label}: worktree subject is stale; print a current one with "

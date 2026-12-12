@@ -35,11 +35,13 @@ from check_project_memory import (
     sha256,
     v3_git_head,
     v3_git_ignored,
+    v3_git_paths_match,
     v3_git_regular_file,
     v3_git_scope_error,
     v3_git_status,
     v3_project_relative_path,
     v3_protected_paths,
+    v3_protection_covers,
     v3_review_required,
     v3_visible_git_paths,
     v3_worktree_digest,
@@ -155,7 +157,10 @@ def subject_lines(project_root: Path, kind: str, raw_paths: list[str]) -> list[s
     else:
         digest = v3_worktree_digest(project_root, names)
         if digest is None:
-            raise Refusal("cannot compute the worktree digest; check Git index flags or use sha256 for a single file")
+            raise Refusal(
+                "cannot compute the worktree digest; check exact path names, repository boundaries "
+                "and Git index flags or use sha256 for a single file"
+            )
         value = f"worktree:{digest}"
     lines = [f'subject: "{value}"', f"subject_paths: [{', '.join(yaml_path(path) for path in names)}]"]
     return checked_round_trip(lines, {"subject": value, "subject_paths": names})
@@ -323,15 +328,28 @@ def check_archive_destinations(plan: ArchivePlan, moved_files: list[Path]) -> No
 
     root = git_path("--show-toplevel")
     git_dir = git_path("--absolute-git-dir")
-    target = plan.destination.relative_to(root)
+    # Git can report a different spelling of the same project root.
+    prefix = git_path("--show-prefix")
+    if prefix.is_absolute() or ".." in prefix.parts or not (root / prefix).samefile(plan.project_root):
+        raise Refusal("cannot locate the archive project inside the git worktree")
+    relative = plan.destination.relative_to(plan.project_root)
+    target = prefix / relative
+    # An empty simulation index cannot see gitlink ancestors or skip-worktree
+    # ignore rules. Check the real index before relying on the simulated one.
+    parent_check = run_git(plan.project_root, "check-ignore", "--", relative.as_posix())
+    if parent_check.returncode not in (0, 1):
+        raise Refusal(f"git cannot stage {target}; check for a submodule at the destination")
+    ignores = [parent / ".gitignore" for parent in target.parents]
+    missing = [path.as_posix() for path in ignores if not (root / path).exists()]
+    if missing and v3_visible_git_paths(root, missing) is None:
+        raise Refusal(f"git cannot stage {target} reliably; check sparse or hidden ignore rules")
     updated = {rewrite.path: rewrite.updated for rewrite in plan.rewrites}
     with tempfile.TemporaryDirectory(prefix="project-memory-paths-") as folder:
         scratch = Path(folder).resolve()
         tree = scratch / "worktree"
         (tree / target).mkdir(parents=True)
         (scratch / "objects").mkdir()
-        for parent in target.parents:
-            ignore = parent / ".gitignore"
+        for ignore in ignores:
             path = root / ignore
             if path.is_file() and not path.is_symlink():
                 (tree / ignore).write_bytes(updated.get(path, path.read_bytes()))
@@ -341,8 +359,12 @@ def check_archive_destinations(plan: ArchivePlan, moved_files: list[Path]) -> No
             expected.add(name.as_posix())
             file = tree / name
             file.parent.mkdir(parents=True, exist_ok=True)
-            if file.name == ".gitignore":
+            if file.name.lower() == ".gitignore":
                 file.write_bytes(updated.get(source, source.read_bytes()))
+                original = source.with_name(".gitignore")
+                simulated = file.with_name(".gitignore")
+                if (original.exists() and original.samefile(source)) != (simulated.exists() and simulated.samefile(file)):
+                    raise Refusal(f"git cannot stage {target} reliably across different filesystem case rules")
             else:
                 file.touch()
 
@@ -372,7 +394,7 @@ def check_archive_destinations(plan: ArchivePlan, moved_files: list[Path]) -> No
 
         probe("add", "--intent-to-add", "--", target.as_posix())
         staged = {os.fsdecode(name) for name in probe("ls-files", "-z").split(b"\0") if name}
-        if staged != expected:
+        if not v3_git_paths_match(tree, expected, staged):
             raise Refusal(
                 "git cannot stage the exact archive file set; check ignore rules for: "
                 + ", ".join(sorted(expected ^ staged))
@@ -668,11 +690,12 @@ def plan_archive(project_root: Path, task_id: str) -> ArchivePlan:
             touched = [
                 (action, folder)
                 for action, folder in (("move", moved_folder), ("create", created_folder))
-                if folder.is_relative_to(candidate) or candidate.is_relative_to(folder)
+                if v3_protection_covers(project_root, candidate, folder)
+                or v3_protection_covers(project_root, folder, candidate)
             ]
             touched += [
                 ("rewrite", PurePosixPath(relative(path))) for path in rewrites
-                if path.relative_to(project_root).is_relative_to(candidate)
+                if v3_protection_covers(project_root, candidate, path.relative_to(project_root))
             ]
             if touched:
                 action, path = touched[0]
@@ -716,7 +739,7 @@ def plan_archive(project_root: Path, task_id: str) -> ArchivePlan:
             raise Refusal(f"work/active/{task_id}/ has uncommitted or untracked changes; commit them first")
         tracked = git_tracked(project_root, [relative(source)])
         moved = {relative(path) for path in moved_files}
-        if moved != tracked:
+        if not v3_git_paths_match(project_root, moved, tracked):
             raise Refusal(
                 "archive source contains missing files or files not tracked by git (including ignored files): "
                 + ", ".join(sorted(moved ^ tracked))
@@ -726,8 +749,8 @@ def plan_archive(project_root: Path, task_id: str) -> ArchivePlan:
         rewrite_names = [relative(path) for path in rewrites]
         if rewrite_names:
             tracked = git_tracked(project_root, rewrite_names)
-            untracked = [name for name in rewrite_names if name not in tracked]
-            if untracked:
+            if not v3_git_paths_match(project_root, set(rewrite_names), tracked):
+                untracked = [name for name in rewrite_names if name not in tracked]
                 raise Refusal(
                     "files archive would rewrite are not tracked by git (untracked or ignored), "
                     "so git could not restore them: " + ", ".join(untracked)
