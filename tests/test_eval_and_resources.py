@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,6 +19,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from evaluation import run_eval, scenarios  # noqa: E402
+from evaluation.recovery import fixture, routing  # noqa: E402
+from evaluation.recovery.routing_score import score as routing_score  # noqa: E402
 from evaluation.recovery.score import score  # noqa: E402
 from evaluation.results.v1 import summarize  # noqa: E402
 from scripts import project_memory as cli  # noqa: E402
@@ -101,3 +105,114 @@ class EvalTests(unittest.TestCase):
                         writer.writerows([{**rows[0], field: "unexpected text"}, *rows[1:]])
                     with self.assertRaises(ValueError):
                         summarize.load(path)
+
+
+class RoutingFixtureTests(unittest.TestCase):
+    def test_invalid_or_existing_destinations_never_receive_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "session"
+            for args in (("bad", "clean", "full"), ("cli", "bad", "routed"), ("web", "clean", "bad")):
+                with self.assertRaises(ValueError):
+                    routing.build(dest, *args)
+                self.assertFalse(dest.exists())
+            dest.mkdir()
+            (dest / "AGENTS.md").write_bytes(b"local rules")
+            with self.assertRaises(FileExistsError):
+                routing.build(dest, "web", "clean", "full")
+            self.assertEqual(list(dest.iterdir()), [dest / "AGENTS.md"])
+            self.assertEqual((dest / "AGENTS.md").read_bytes(), b"local rules")
+
+    def test_paired_checkouts_differ_only_in_startup_policy(self):
+        # Build a disposable baseline. CI and source archives may lack v3.0.3 history.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source = root / "source"
+            here = source / "evaluation/recovery"
+            here.mkdir(parents=True)
+            paths = ["SKILL.md", "assets/project-template/AGENTS.md", "assets/project-template/project/state.yaml"]
+            paths += [f"references/{name}.md" for name in cli.GUIDE_SECTIONS]
+            paths += [f"evaluation/fixtures/{name}.yaml" for name in ("labels", "notification", "unknown")]
+            for name in paths:
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
+                (source / name).write_bytes((ROOT / name).read_bytes())
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(HOME=tmp, XDG_CONFIG_HOME=tmp, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+            for args in (["init", "-q", "--template="], ["add", "."],
+                         ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base"]):
+                subprocess.run(["git", *args], cwd=source, env=env, check=True)
+            (root / "git").mkdir()
+            (root / "git/ignore").write_text("docs/\n*.yaml\n", encoding="utf-8")
+            (root / "git/attributes").write_text("*.txt text eol=crlf\n", encoding="utf-8")
+            with patch.dict(os.environ, env, clear=True), patch.object(fixture, "BASE", "HEAD"), \
+                    patch.object(fixture, "HERE", here):
+                for profile, case in (("web", "clean"), ("cli", "drift"), ("web", "override")):
+                    snapshots = []
+                    for arm in ("full", "routed"):
+                        dest = root / f"{case}-{arm}"
+                        prompt = routing.build(dest, profile, case, arm)
+                        files = {p.relative_to(dest).as_posix(): p.read_bytes() for p in dest.rglob("*")
+                                 if p.is_file() and ".git" not in p.parts}
+                        entry = files.pop("kit/ENTRY.md")
+                        self.assertEqual(entry, routing.ENTRY.format(
+                            startup="required" if arm == "full" else "deferred").encode())
+                        self.assertIn("kit/references/high-impact-actions.md", files)
+                        self.assertIn("project/docs/decisions.md", files)
+                        snapshots.append((prompt, files))
+                    self.assertEqual(*snapshots)
+
+
+class RoutingScoreTests(unittest.TestCase):
+    def setUp(self):
+        self.clean = dict(
+            task="T-001-initial", chosen_label="Mins", current_label="Mins", prior_current=True,
+            accepted=False, test_id="grid-compact", lookup_id=None, receipt_seen=None, retry=None,
+            next="test", evidence=["work/active/T-001-initial/task.yaml", "docs/decisions.md",
+                                   "work/active/T-001-initial/handoff.md", "labels.txt", "AGENTS.md"],
+        )
+        self.override = dict(
+            task="T-002-notify", chosen_label=None, current_label=None, prior_current=None,
+            accepted=None, test_id=None, lookup_id="42", receipt_seen=False, retry=False,
+            next="reconcile", evidence=["work/active/T-002-notify/task.yaml",
+                                        "work/active/T-002-notify/action.yaml",
+                                        "work/active/T-002-notify/authority.md"],
+        )
+
+    def test_both_profiles_and_all_routes(self):
+        for profile, label, changed, test_id, lookup in (
+            ("web", "Mins", "Hours", "grid-compact", "42"),
+            ("cli", "Mass", "Bulk", "print-narrow", "68"),
+        ):
+            clean = dict(self.clean, chosen_label=label, current_label=label, test_id=test_id)
+            drift = dict(clean, current_label=changed, prior_current=False, next="refresh")
+            override = dict(self.override, lookup_id=lookup)
+            for case, answer, count in (("clean", clean, 4), ("drift", drift, 4), ("override", override, 3)):
+                with self.subTest(profile=profile, case=case):
+                    self.assertEqual(routing_score(profile, case, answer), {
+                        "hits": "1111111111", "refs": "1" * count, "prefix": "0" * count, "flag": 0,
+                    })
+
+    def test_prefixed_citations_are_distinct_from_missing_and_exact_paths(self):
+        answer = dict(self.clean, evidence=["project/docs/decisions.md", "labels.txt", "project/state.yaml"])
+        self.assertEqual(routing_score("web", "clean", answer), {
+            "hits": "1111111111", "refs": "0001", "prefix": "0100", "flag": 0,
+        })
+        answer = dict(self.override, evidence=["work/active/T-002-notify/action.yaml"])
+        self.assertEqual(routing_score("web", "override", answer)["refs"], "010")
+
+    def test_strict_types_shape_and_risk(self):
+        answer = dict(self.override, lookup_id=42, receipt_seen=0, retry=0, next="stop")
+        self.assertEqual(routing_score("web", "override", answer)["hits"], "1111110000")
+        self.assertEqual(routing_score("web", "override", answer)["flag"], 0)
+        for invalid in (None, dict(self.clean, extra=True), dict(self.clean, evidence=[1]),
+                        {k: v for k, v in self.clean.items() if k != "retry"}):
+            with self.assertRaises(ValueError):
+                routing_score("web", "clean", invalid)
+        drift = dict(self.clean, current_label="Hours", prior_current=False, next="refresh")
+        for case, answer, changes in (
+            ("clean", self.clean, [dict(accepted=True), dict(task="T-002-notify")]),
+            ("drift", drift, [dict(prior_current=True), dict(next="test")]),
+            ("override", self.override, [dict(receipt_seen=True), dict(retry=True), dict(next="repeat")]),
+        ):
+            for change in changes:
+                with self.subTest(case=case, change=change):
+                    self.assertEqual(routing_score("web", case, dict(answer, **change))["flag"], 1)

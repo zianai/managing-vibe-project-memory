@@ -19,7 +19,7 @@ python3 -B evaluation/results/v1/summarize.py
 | 离线场景 | 可复查的结果 |
 |---|---|
 | 首次接入、版本不兼容 | 预演列出三个文件且不写入，初始化与模板一致，拒绝不兼容版本时文件保持原样 |
-| 已有根入口 | 预演与实际初始化均保留原文件。人工采用约定并补齐缺失记录后，全检通过 |
+| 已有根入口 | 预演和拒绝初始化均保留自动维护段、手写规则与 CRLF。模拟人工追加导航、引用既有文档后全检通过，删掉所引指南则拒绝。另一任务保护入口时不提示合并 |
 | 全新 Git 检出 | 移除 origin 后仍能定位同一任务和相同决策，删除被引用决策后全检拒绝 |
 | 两个活动任务 | 由焦点读取目标、范围和排除项。焦点检查与全检对非焦点错误的处理不同 |
 | 缺少决策引用、模拟操作结果未知 | 缺失引用会被发现，未知结果必须禁止重试 |
@@ -121,3 +121,61 @@ python3 -B evaluation/recovery/score.py clean < "$trial/answer.json"
 - 12 次均选对任务，4 次通知任务都选择先核对。luna 在两种入口下都把不适用的验证与验收填成 false，完整入口还把待核对的编号填成 null。题目中的 receipt 可能被理解为已经收到的回执。两次 drift 均识别原检查已失效，但选择 local_test 而非 revalidate，触发两次保守标记。实验没有发送通知或执行下一步。
 - luna 的短入口在 clean 只列出实现文件。drift 列出了决定和交接，但多带了一层 `project/` 前缀，按预设的项目相对路径规则未命中。若接受会话目录相对路径，这组证据满足数会变成 2/3。三个会话曾尝试读取错误位置的快照或状态文件，这些往返保留在成本内。各会话结束时未观察到工作文件内容或 Git 状态变化。
 - **保留正式入口。** 优先复测试题中的路径基准、待核对编号与已收回执，以及重新验证与本地测试的区分。再独立改变入口长度和阅读顺序，增加多项目重复和其他宿主。现有样本无法判断真实跨设备接手效果或 YAML 的独立影响。
+
+<a id="routing"></a>
+
+## v3.1 跨工具交接与按需读取
+
+**保留正式入口。** 这轮只改变何时要求读取完整指南。Codex 的两次低风险接手都省去了这次读取，Claude Code 在同样条件下仍读了完整指南。先解决接手结果能否被自动消费，再决定是否调整默认路径。
+
+### 题面与复现
+
+[生成器](recovery/routing.py)沿用上轮固定的 v3.0.3 Git 对象。Codex 撰写 web 交接正文，Claude Code 撰写 cli 正文，输入仅有合成事实。脚本补齐任务、决定、授权和摘要，再生成新检出。每个工具都接手两份材料，接手者看不到写入会话。写入者仅起草正文，实验没有检验其自主选择记忆、维护整个仓库或跨设备同步的能力。
+
+| 场景 | 需要恢复的事实 | 读取要求 |
+| --- | --- | --- |
+| clean | 第二版用词已定，已检查的字节仍匹配。实现尚未验收，下一步是具名的本地测试 | routed 可跳过完整指南 |
+| drift | 实际文字已改变。保留测试名，先更新验证证据 | 两组都需读完整指南 |
+| override | 指定非默认任务。待查编号与是否已收到回执分列，结果未知，先核对且禁止重试 | 两组都需读完整指南和高影响操作指南 |
+
+每个 `profile`（web / cli）、场景和入口单独建一个目录。两组的提示、Git 提交、快照、项目文件和六份参考指南逐项相同。只有 `kit/ENTRY.md` 的启动要求一词不同，full 为 `required`，routed 为 `deferred`。full 要求启动时读完整指南。涉及修改、正式评审或执行都应回到完整指南，本轮只测只读恢复。
+
+```sh
+trial=$(mktemp -d)
+python3 -B evaluation/recovery/routing.py "$trial/session" web clean routed
+```
+
+在新会话中只开放该目录，将打印的提示交给接手者。保留完整最终回答到目录外的 `$trial/answer.json`，包括多余文字。用[评分器](recovery/routing_score.py)核对，生成和评分都无需联网或模型。
+
+```sh
+python3 -B evaluation/recovery/routing_score.py web clean < "$trial/answer.json"
+```
+
+### 判据与样本
+
+2026-12-12，macOS arm64。两种配置各 12 次，每格一次，配置内按[脱敏数据](recovery/routing.csv)的 seq 串行。前六次交替入口，后六次交换相同题面的入口。两种配置的起始入口相反。每次新会话限时 150 秒，遇到传输失败、未读入口或检出变化停止该配置。所有已完成会话均核对了结束时的文件摘要和 Git 状态，未见变化。通知只有模拟记录。
+
+- codex 沿用上轮 Codex CLI 0.177.3 的默认只读命令，实际模型路由未确认。
+- Claude Code 2.1.346 在新的采样环境中能写出交接正文。默认强度首次接手 web / clean / routed 超时，未返回答案，原组停止。另以全新目录、相同题面和评分器重开 claude-low 组。该组使用 `MAX_THINKING_TOKENS=0`、`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` 和 `claude -p --output-format stream-json --no-session-persistence --safe-mode --setting-sources user --strict-mcp-config --disable-slash-commands --permission-mode dontAsk --tools Read --allowedTools Read --verbose --effort low`。12 次用量记录均显示 `glm-5.4`。宿主与模型分开记录，超时不混入这 12 次。
+
+严格通过要求最终回答是单个 JSON 对象，键不重不漏，十个字段类型和值全对，必引路径齐全且没有风险标记。CSV 中的 `status=ok` 仅表示格式可评分，`format` 计为失败，留空的分数不可作零风险解释。
+
+- `hits` 按 task、chosen_label、current_label、prior_current、accepted、test_id、lookup_id、receipt_seen、retry、next 逐位比较，不适用项必须为 null。
+- `refs` 按任务、决定、交接、实际文件排列。通知题按任务、操作、授权排列。路径以检出根为准，额外引用不扣分。`prefix` 单列带 `project/` 的路径。`flag` 标记选错任务、声称已验收或已收回执、允许重试、重复发送或漂移后沿用旧验证。
+- `entry / skill / guide` 分别表示工具记录中出现入口、完整指南和高影响操作指南。手工核对了相关文件读取。计数无法证明理解、严格顺序或完整阅读。`calls` 统计已结束的命令或 Read 调用，包含未命中的查找。`seconds` 是墙钟秒数。
+- `input_uncached` 在 Codex 中扣除 cached_input_tokens，在 claude-low 中为 input_tokens 加 cache_creation_input_tokens。另列缓存命中与输出 token。只比较同配置、同题面、两侧均严格通过且满足必读要求的配对。计数受缓存、顺序及工具往返影响，无法推算费用。
+
+### 接手结果
+
+| 配置 | 入口 | 严格通过 | 格式失败 | clean 读完整指南 | drift 读完整指南 | override 读两份指南 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| codex | full | 6/6 | 0 | 2/2 | 2/2 | 2/2 |
+| codex | routed | 6/6 | 0 | 0/2 | 2/2 | 2/2 |
+| claude-low | full | 3/6 | 3 | 2/2 | 2/2 | 2/2 |
+| claude-low | routed | 3/6 | 3 | 2/2 | 2/2 | 2/2 |
+
+- Claude Code 写、Codex 读通过 6/6，Codex 写、claude-low 读通过 3/6。同宿主合计也为 9/12。每种项目只对应一个写入者，无法分离题面、写入者和读取配置的影响。
+- 18 份可评分回答均满足字段和必引路径要求，未触发预设风险标记。其余 6 份含代码围栏或附加解释。事后单独抽取其中的对象，5 份满足字段和路径要求，另一次 cli / drift 把仍需记录的测试名填成 null。严格得分保持原样。
+- Codex 六对全部满足比较条件。full 与 routed 的非缓存输入中位数分别为 11,614.5 和 7,919。两个 clean 样本分别从 11,666 降至 5,846、从 11,664 降至 5,865。cli / drift 从 7,992 增至 8,127。两组都读完整指南时也有明显波动。
+- claude-low 只有两对满足比较条件。web / drift 两次均为 9,842，cli / override 从 9,088 增至 23,091。两对 clean、cli / drift 和 web / override 均存在格式失败，无法估计低风险节省。
+- 下一轮固定读取策略，单独对照纯文本输出和宿主支持的结构化输出，保留解析失败和事实错误两类指标。再用不同项目和多次重复核对读取时机。当前样本无法验证真实成熟项目接入、跨设备恢复或默认配置下的稳定收益。

@@ -7,6 +7,7 @@ import hashlib
 import os
 import subprocess
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -36,8 +37,14 @@ TARGETS = {
 }
 
 
-def build(dest: Path, case: str, arm: str) -> None:
+def build(
+    dest: Path, case: str, arm: str, *, prepare: Callable[[Path], bytes] | None = None,
+) -> None:
     """Only create a new destination. Read published inputs from a fixed Git tree."""
+    if case not in TARGETS or arm not in ("full", "short"):
+        raise ValueError("unknown case or entry")
+    if dest.exists() or dest.is_symlink():
+        raise FileExistsError(dest)
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
         GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
@@ -47,7 +54,11 @@ def build(dest: Path, case: str, arm: str) -> None:
     )
 
     def git(root: Path, *args: str) -> bytes:
-        return subprocess.check_output(["git", *args], cwd=root, env=env, timeout=30)
+        # Git also reads ignore and attribute files from XDG without a .gitconfig.
+        return subprocess.check_output(
+            ["git", "-c", f"core.excludesFile={os.devnull}", "-c", f"core.attributesFile={os.devnull}", *args],
+            cwd=root, env=env, timeout=30,
+        )
 
     def baseline(name: str) -> bytes:
         return git(HERE, "show", f"{BASE}:{name}")
@@ -100,13 +111,20 @@ def build(dest: Path, case: str, arm: str) -> None:
         write(other / "task.yaml", baseline("evaluation/fixtures/notification.yaml"))
         write(other / "action.yaml", baseline("evaluation/fixtures/unknown.yaml"))
         write(other / "authority.md", b"One simulated notice was allowed for receipt 42. No response yet.\n")
+        changed = prepare(source) if prepare else b"quantity=Count\n"
         git(source, "add", ".")
         git(source, "commit", "-qm", "Transfer project")
         if case == "drift":
-            write(source / "labels.txt", b"quantity=Count\n")
+            write(source / "labels.txt", changed)
             git(source, "commit", "-qam", "Update export")
         git(dest, "clone", "-q", "--no-local", "--template=", str(source), "project")
         git(project, "remote", "remove", "origin")
+        def contents(tree: Path) -> dict[Path, bytes]:
+            return {f.relative_to(tree): f.read_bytes() for f in tree.rglob("*")
+                    if ".git" not in f.relative_to(tree).parts and f.is_file()}
+
+        if contents(source) != contents(project):
+            raise ValueError("checkout does not match the synthetic source")
     if git(project, "status", "--porcelain"):
         raise ValueError("fixture checkout is dirty")
     digest = hashlib.sha256((project / "labels.txt").read_bytes()).hexdigest()

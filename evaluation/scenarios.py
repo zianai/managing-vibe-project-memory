@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,7 +15,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 SCRIPTS = FIXTURES.parents[1] / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
-from flat_yaml import load_flat_yaml  # noqa: E402
+from flat_yaml import load_flat_yaml, parse_flat_yaml_text  # noqa: E402
 
 Result = tuple[str, str, str]
 FOCUS = "T-001-initial"
@@ -79,36 +81,99 @@ def _cases(root: Path, env: dict[str, str]) -> Iterator[Result]:
             for p in project.rglob("*")
         }
 
-    # Give each attempt its own project so a bad preview cannot affect the real run.
-    for name, args in (("existing-agents-preview", ("--dry-run",)), ("existing-agents-init", ())):
-        existing = root.parent / name
-        existing.mkdir()
-        (existing / "AGENTS.md").write_bytes(b"Keep stored keys stable when changing export labels.\n")
-        before = snapshot(existing)
-        result = cli("init", *args, cwd=existing, check=False)
-        refused = result.returncode == 2 and "AGENTS.md" in result.stderr and "manual merge" in result.stderr
-        preserved = before == snapshot(existing)
-        expected = "manual merge required, unchanged"
-        yield name, expected, expected if refused and preserved else f"{diagnostic(result)} {preserved=}"
+    # Separate synthetic projects keep a failed preview from changing later probes.
+    def existing_project(name: str) -> Path:
+        project = root.parent / name
+        (project / "docs").mkdir(parents=True)
+        (project / "AGENTS.md").write_bytes(
+            b"<!-- BEGIN framework-managed -->\r\nRead docs/exports.md before editing labels.\r\n"
+            b"<!-- END framework-managed -->\r\n\r\n# Local rules\r\n"
+            b"Follow docs/keys.md for stored keys. Ask the owner before changing the format.\r\n"
+        )
+        (project / "docs/exports.md").write_bytes(b"Use labels.txt for export headings of up to four letters.\n")
+        (project / "docs/keys.md").write_bytes(b"Saved exports use the quantity key. Keep that key stable.\n")
+        (project / "labels.txt").write_bytes(b"quantity=Quantity\n")
+        return project
 
-    # Simulate a maintainer reconciling the contract, not an init override.
-    adopted = root.parent / "existing-agents-init"
+    def entry_probe(
+        name: str, project: Path, *args: str, inventory: tuple[str, ...] = (), blocker: str = ""
+    ) -> Result:
+        before = snapshot(project)
+        result = cli("init", *args, cwd=project, check=False)
+        refused = (
+            result.returncode == 2 and "ERROR existing AGENTS.md" in result.stderr
+            and "manual merge is required" in result.stderr and blocker in result.stderr
+        )
+        preserved = before == snapshot(project)
+        hints = ("template agents", "check --full")
+        if inventory:
+            prefixes = ("KEEP ", "MISSING ", "CREATE ", "SKIP ")
+            lines = tuple(line for line in result.stdout.splitlines() if line.startswith(prefixes))
+            matches = lines == inventory and all(hint in result.stdout for hint in hints)
+        else:
+            matches = not result.stdout and not any(hint in result.stderr for hint in hints)
+        expected = f"{blocker or 'manual merge required'}, {', '.join(inventory) or 'no guidance'}, unchanged"
+        if refused and preserved and matches:
+            return name, expected, expected
+        return name, expected, f"{diagnostic(result)} {preserved=}"
+
+    yield entry_probe(
+        "existing-agents-preview", existing_project("preview"), "--dry-run",
+        inventory=("KEEP AGENTS.md", "MISSING project/state.yaml", f"MISSING {ACTIVE}/task.yaml"),
+    )
+    yield entry_probe("existing-agents-init", existing_project("init"))
+
+    # Simulate a maintainer appending navigation outside the managed block.
+    adopted = existing_project("adopted")
     entry = adopted / "AGENTS.md"
-    original_entry = entry.read_bytes()
-    entry.write_bytes(original_entry + b"\n" + cli("template", "agents").stdout.encode())
-    for name, path in (("state", "project/state.yaml"), ("task", f"{ACTIVE}/task.yaml")):
-        body = cli("template", name).stdout
-        body = body.replace("{{PROJECT_ID}}", "LABELS").replace("{{PROJECT_NAME}}", "Labels")
-        body = body.replace("{{TASK_ID}}", FOCUS).replace("{{DATE}}", "2026-01-01")
-        target = adopted / path
+    expected_files = snapshot(adopted)
+    navigation = (
+        b"\r\n# Recovery\r\nRead project/state.yaml, then work/active/<active_task>/task.yaml and its references.\r\n"
+        b"Stay in scope. Leave protected paths untouched. Ask the owner about conflicting rules.\r\n"
+    )
+    expected_files["AGENTS.md"] = entry.read_bytes() + navigation
+    with entry.open("ab") as handle:
+        handle.write(navigation)
+
+    def add_record(relative: str, template: str, **fields: object) -> None:
+        record = parse_flat_yaml_text(cli("template", template).stdout)
+        record.update(fields, updated="2026-01-01")
+        target = adopted / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("x", encoding="utf-8") as handle:
-            handle.write(body)
+            for key, value in record.items():
+                handle.write(f"{key}: {json.dumps(value)}\n")
+
+    add_record("project/state.yaml", "state", project_id="LABELS", project_name="Labels", active_task=FOCUS)
+    add_record(
+        f"{ACTIVE}/task.yaml", "task", id=FOCUS, status="paused", goal="Shorten the local quantity heading",
+        scope=["labels.txt"], non_goals=["Changing the export format"], acceptance=["The local export shows Qty"],
+        context_refs=["docs/exports.md"], decision_refs=["docs/keys.md"],
+    )
     before_check = snapshot(adopted)
     name, expected, observed = probe("manual-entry-check", "--full", cwd=adopted)
-    if before_check != snapshot(adopted) or not entry.read_bytes().startswith(original_entry):
-        observed = "manual integration changed during check"
+    if before_check != snapshot(adopted) or not expected_files.items() <= before_check.items():
+        observed = "original files or manual integration changed"
     yield name, expected, observed
+
+    missing = shutil.copytree(adopted, root.parent / "missing-guide")
+    (missing / "docs/exports.md").unlink()
+    yield probe(
+        "manual-entry-missing-guide", "--full", "context_refs[0]: referenced path does not exist", cwd=missing
+    )
+    yield entry_probe(
+        "manual-entry-preview", adopted, "--dry-run",
+        inventory=("KEEP AGENTS.md", "KEEP project/state.yaml", f"KEEP {ACTIVE}/task.yaml"),
+    )
+    add_record(
+        "work/active/T-002-guide/task.yaml", "task", id="T-002-guide", status="paused",
+        goal="Document the heading limit", scope=["docs/exports.md"], non_goals=["Changing local rules"],
+        acceptance=["The guide includes a short example"], protected_paths=["AGENTS.md"],
+    )
+    yield entry_probe(
+        "manual-entry-protected", adopted, "--dry-run",
+        blocker="protected by 'AGENTS.md' in work/active/T-002-guide/task.yaml",
+    )
 
     preview = cli("init", "--dry-run")
     files = {"AGENTS.md", "project/state.yaml", f"{ACTIVE}/task.yaml"}
