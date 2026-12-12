@@ -264,9 +264,9 @@ class ArchivedClaimsTest(ProjectCase):
         old = "T-002-other"
         archived = f"work/archive/{old}"
         alias = f"work/ARCHIVE/{old}"
-        folder = self.project / alias
+        folder = self.project / archived
         folder.mkdir(parents=True)
-        if not (self.project / archived).exists():
+        if not (self.project / alias).exists():
             self.skipTest("requires a case-insensitive filesystem")
         (self.task_dir / "decisions.md").write_text("First decision\n", encoding="utf-8")
         sha = self.commit("subject before archive")

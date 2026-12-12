@@ -243,6 +243,39 @@ class ArchiveGitOwnershipTest(AuditArchiveCase):
     def test_refuses_destination_below_a_case_alias_of_a_gitlink(self) -> None:
         self.assertGitlinkBlocksArchive("work/ARCHIVE")
 
+    def test_gitlink_check_does_not_depend_on_pathspec_environment(self) -> None:
+        with patch.dict(os.environ, GIT_LITERAL_PATHSPECS="1"):
+            self.assertGitlinkBlocksArchive("work/archive")
+
+    def test_gitlink_alias_in_monorepo_prefix(self) -> None:
+        self.finished_task_with_records()
+        parent = self.project / "Sub"
+        parent.mkdir()
+        if not (self.project / "SUB").exists():
+            self.skipTest("requires a case-insensitive filesystem")
+        for name in ("AGENTS.md", "project", "work"):
+            (self.project / name).rename(parent / name)
+        (parent / "work/archive").mkdir()
+        sha = self.commit("nested project")
+        self.git("update-index", "--add", "--cacheinfo", "160000", sha, "SUB/work/archive")
+        self.git("commit", "-qm", "gitlink with aliased project prefix")
+        before = tree_snapshot(self.project)
+        for flags in (("--dry-run",), ()):
+            result = project_memory("archive", parent, TASK_ID, *flags)
+            self.assertEqual(result.returncode, 2, output(result))
+            self.assertIn("cannot stage", result.stderr)
+            self.assertEqual(tree_snapshot(self.project), before)
+
+    def test_archive_directory_must_have_the_protocol_spelling_on_disk(self) -> None:
+        self.finished_task_with_records()
+        self.commit("source")
+        (self.project / "work/ARCHIVE").mkdir()
+        if (self.project / "work/archive").exists():
+            self.assertArchiveRefusedWithoutWrites("cannot stage")
+        else:
+            self.assertPasses(self.archive(TASK_ID))
+            self.assertTrue((self.project / ARCHIVED_TASK / "task.yaml").is_file())
+
     def test_refuses_destination_in_a_nested_repository_with_a_gitfile(self) -> None:
         self.finished_task_with_records()
         self.commit("base")

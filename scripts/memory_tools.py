@@ -338,22 +338,30 @@ def check_archive_destinations(plan: ArchivePlan, moved_files: list[Path]) -> No
     target = prefix / relative
     # An empty simulation index cannot see gitlink ancestors or skip-worktree
     # ignore rules. Check the real index before relying on the simulated one.
-    parent = plan.destination.parent
-    if parent.exists():
-        owner = run_git(parent, "rev-parse", "--show-toplevel")
-        if owner.returncode or not root.samefile(os.fsdecode(owner.stdout.removesuffix(b"\n"))):
-            raise Refusal(f"git cannot stage {target}; the archive directory belongs to a different repository")
-    # Inspect the archive directory itself, not all its contents. A gitlink can
-    # be recorded with a different case even when the directory is empty.
-    archive = relative.parent.as_posix()
-    entries = run_git(
-        plan.project_root, "ls-files", "-z", "--", f":(icase,literal){archive}", f":(icase,glob,exclude){archive}/**"
-    )
-    if entries.returncode or any(
-        v3_protection_covers(plan.project_root, Path(os.fsdecode(name)), relative.parent)
-        for name in entries.stdout.split(b"\0") if name
-    ):
-        raise Refusal(f"git cannot stage {target}; check for a submodule at the destination")
+    parent = plan.project_root
+    for part in relative.parent.parts:
+        if not (parent / part).exists():
+            break
+        # Git's literal add can silently omit a directory alias even when
+        # opening it works and there are no entries for it in the index.
+        if part not in os.listdir(parent):
+            raise Refusal(f"git cannot stage {target}; check the on-disk spelling of {relative.parent}")
+        parent /= part
+    owner = run_git(parent, "rev-parse", "--show-toplevel")
+    if owner.returncode or not root.samefile(os.fsdecode(owner.stdout.removesuffix(b"\n"))):
+        raise Refusal(f"git cannot stage {target}; the archive directory belongs to a different repository")
+    # Git does not apply icase to an implicit monorepo prefix. Include it in
+    # the literal pathspec and keep this query independent of caller defaults.
+    archive = target.parent.as_posix()
+    entries = run_git(root, "--no-literal-pathspecs", "ls-files", "-z", "--", f":(icase,literal){archive}")
+    if entries.returncode:
+        raise Refusal(f"git cannot stage {target}; cannot inspect the archive directory in the index")
+    for name in entries.stdout.split(b"\0"):
+        if not name or name.startswith(os.fsencode(archive + "/")):
+            continue
+        indexed = Path(os.fsdecode(name))
+        if v3_protection_covers(root, target.parent, indexed):
+            raise Refusal(f"git cannot stage {target}; check for a submodule or an index alias at the destination")
     ignores = [parent / ".gitignore" for parent in target.parents]
     missing = [path.as_posix() for path in ignores if not (root / path).exists()]
     if missing and v3_visible_git_paths(root, missing) is None:
