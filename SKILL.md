@@ -53,7 +53,9 @@ Optional adapters and milestones require explicit flags.
 Initialization never overwrites existing files. Stop for incompatible state,
 a root contract requiring manual merge, protected paths, or symlink redirection
 at or below the resolved project root (symlinked ancestors are fine).
-Preserve pre-existing and source-unknown changes.
+Preserve pre-existing and source-unknown changes. For a custom `AGENTS.md`,
+use the dry-run inventory and [manual integration steps](README.md#existing-entry).
+Exit 2 still means stop. Never replace the existing entry to make init pass.
 
 The optional `scripts/project_memory.py init|check` dispatcher invokes these
 same implementations. Its `guide` and `template` commands only print existing

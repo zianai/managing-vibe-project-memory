@@ -243,9 +243,27 @@ python3 "<skill-dir>/scripts/init_project_memory.py" "<project-root>" \
   --dry-run
 ```
 
+<a id="existing-entry"></a>
+
+#### 已有 AGENTS.md 的项目
+
+如果现有入口与模板不同，预演和实际初始化都返回 `2`，保留原文件。预演会先检查现有状态、任务和保护路径。若发现其他阻断原因，先处理错误，再重新预演。只有入口需要人工合并时，预演会列出本次选择的目标。默认清单示例如下。
+
+```text
+KEEP AGENTS.md
+MISSING project/state.yaml
+MISSING work/active/T-001-initial/task.yaml
+```
+
+`KEEP` 表示文件已存在，`MISSING` 表示缺失。清单仅供比较。任何活动任务保护入口或待写路径时，请勿手工改动。希望沿用自定义入口时，可在单独分支上按以下步骤接入。
+
+1. 用 `python3 "<skill-dir>/scripts/project_memory.py" template agents` 查看约定。保留项目规则、自动维护的段落和已有文档，逐项核对冲突。在现有入口手工补充恢复顺序、记录位置、任务边界和授权规则。无法调和的规则先交由项目负责人决定。
+2. 同一命令换用 `template state`、`template task` 查看原始模板。仅补齐缺失且确认可写的记录，填实占位符、当前目标和验收条件。保持任务目录、任务 ID 和恢复焦点一致。不要用重定向覆盖已有文件。
+3. 运行 `python3 "<skill-dir>/scripts/project_memory.py" check "<project-root>" --full`，再让新会话按入口复述目标、限制和下一步。全检验证记录结构和引用，无法判断本地规则的语义是否一致。自定义入口仍会让后续 `init` 停止，已手工接入的项目可直接运行 `check`。
+
 ### 3. 创建最小内核
 
-确认预览后执行：
+仅在预演成功且确认创建计划后执行初始化。
 
 ```bash
 python3 "<skill-dir>/scripts/init_project_memory.py" "<project-root>" \

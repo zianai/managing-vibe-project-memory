@@ -349,6 +349,7 @@ def initialize(
             print(f"ERROR initialization target must be a file: {relative}", file=sys.stderr)
             return 2
 
+    manual_merge = False
     agents_path = project_root / "AGENTS.md"
     if agents_path.is_file():
         try:
@@ -357,18 +358,32 @@ def initialize(
         except OSError as exc:
             print(f"ERROR cannot compare existing AGENTS.md contract: {exc}", file=sys.stderr)
             return 2
-        if existing_agents != expected_agents:
+        manual_merge = existing_agents != expected_agents
+        if manual_merge:
             print(
                 "ERROR existing AGENTS.md is not the exact compatible protocol 3.0 contract; manual merge is required",
                 file=sys.stderr,
             )
-            return 2
+            if not dry_run:
+                return 2
 
-    # Only outputs that will be created can violate a protection; existing ones are skipped.
     planned_outputs = tuple(relative for relative in targets if not (project_root / relative).exists())
-    incompatibility = incompatible_existing_authority(project_root, task_id, planned_outputs)
+    # A manual preview suggests editing AGENTS.md even when every file already exists.
+    protection_targets = (*planned_outputs, Path("AGENTS.md")) if manual_merge else planned_outputs
+    incompatibility = incompatible_existing_authority(project_root, task_id, protection_targets)
     if incompatibility:
         print(f"ERROR {incompatibility}", file=sys.stderr)
+        return 2
+
+    if manual_merge:
+        print("Manual integration only. No files written.")
+        for relative in targets:
+            status = "MISSING" if relative in planned_outputs else "KEEP"
+            print(f"{status} {relative.as_posix()}")
+        print("Preserve local rules and reconcile AGENTS.md manually with `project_memory.py template agents`.")
+        if any(path in sources for path in planned_outputs):
+            print("For missing records, use `template state` or `template task` and fill in all placeholders.")
+        print("After integration, run `project_memory.py check --full` from the project root.")
         return 2
 
     created_files: list[tuple[Path, bytes]] = []
