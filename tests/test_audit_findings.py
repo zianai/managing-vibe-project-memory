@@ -192,6 +192,38 @@ class ArchiveClaimTest(AuditArchiveCase):
         super().setUp()
         self.git_init()
 
+    def make_stale_review(self) -> None:
+        subject = self.project / "labels.txt"
+        subject.write_text("Qty", encoding="utf-8")
+        sha = self.commit("initial label")
+        self.write_task(render_task(status="done", review_ref=f"{ACTIVE_TASK}/review.md", review_current="true"))
+        (self.task_dir / "review.md").write_text(
+            review_record(sha=sha, subject_paths=["labels.txt"], mode="fresh_context", action_refs=[]),
+            encoding="utf-8",
+        )
+        subject.write_text("Count", encoding="utf-8")
+        self.commit("label changed after review")
+        self.assertFailsWith(self.check("--full"), "git subject is stale")
+
+    def test_report_after_stale_review_becomes_history(self) -> None:
+        self.make_stale_review()
+        result = self.archive(TASK_ID)
+        self.assertEqual(result.returncode, 0, output(result))
+        self.assertPasses(self.check("--full"))
+        self.assertIn("check --full now passes", result.stdout)
+
+    def test_report_after_stale_review_with_an_unrelated_error(self) -> None:
+        self.make_stale_review()
+        self.add_other_task(context_refs="[missing.md]")
+        self.commit("unrelated missing reference")
+        self.assertFailsWith(self.check("--full"), "referenced path does not exist")
+        result = self.archive(TASK_ID)
+        self.assertEqual(result.returncode, 0, output(result))
+        after = self.check("--full")
+        self.assertFailsWith(after, "referenced path does not exist")
+        self.assertNotIn("git subject is stale", output(after))
+        self.assertIn("check --full still fails with 1 error(s)", result.stdout)
+
     def test_archived_tasks_sha256_artifact_keeps_its_bytes(self) -> None:
         artifact = self.task_dir / "deliverable.md"
         artifact.write_text(f"Approved artifact that links to {ACTIVE_TASK}/task.yaml\n", encoding="utf-8")
@@ -411,7 +443,7 @@ class ArchiveReviewScenarioTest(AuditArchiveCase):
         self.assertFailsWith(self.check("--full"), "referenced path does not exist")
         result = self.archive(TASK_ID)
         self.assertEqual(result.returncode, 0, output(result))
-        self.assertIn("still fails with the 1 error(s) it had before; archive added none", result.stdout)
+        self.assertIn("still fails with 1 error(s). No new errors.", result.stdout)
 
     def test_guard_errors_that_only_move_with_the_task_are_not_new(self) -> None:
         # The archived task's own pre-existing error is reported under its new path afterwards.

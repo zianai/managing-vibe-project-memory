@@ -525,7 +525,7 @@ git -C "<project-root>" commit -m "Archive T-001-initial"
 
 1. 先用 `--dry-run` 查看 `MOVE`、`REWRITE`、`STATE` 计划和 `WARNING`，此时不会改动任何文件；
 2. 再执行归档：任务目录移到 `work/archive/`，协议记录中指向它的路径被改写，若 `active_task` 指向该任务则改为 `null`；
-3. 命令会在归档后自动复查 `check --full`：原本通过时输出 `check --full still passes`；原本已有错误时说明错误数没有增加。原有的错误仍需你自己处理；
+3. 归档后会自动复查 `check --full`。归档前后都通过时显示 `check --full still passes`。原有错误全部消失时显示 `check --full now passes`。若仍有错误，命令会报告复查时剩余的错误数。出现新错误时会回滚归档。
 4. 只暂存归档本身的改动：直接运行 `archive` 最后打印的 `git add -A -- …` 命令，它只包含被移动的任务目录和 `REWRITE` 行列出的其他路径（上例假设只改写了 `project/state.yaml`）。不要整目录暂存 `work/` 或 `project/`，以免把他人未提交的改动一起提交；提交前用 `git diff --cached --name-only` 确认索引中没有其他路径。`archive` 从不暂存或提交；任务目录或待改写文件有未提交改动时，它会拒绝执行。
 
 ### 并行执行环境：Git 原生协作

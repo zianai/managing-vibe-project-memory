@@ -831,10 +831,15 @@ def archive_main(argv: list[str]) -> int:
     except GitUnavailable as exc:
         print(f"ERROR cannot run check --full before archiving: {exc}; nothing changed", file=sys.stderr)
         return EXIT_REFUSED
+
+    def verify_archive() -> list[str]:
+        nonlocal remaining
+        remaining = check_project_v3(project_root, "full", [])
+        return introduced_errors(baseline, remaining, args.task_id)
+
+    remaining = baseline
     try:
-        apply_archive(
-            plan, lambda: introduced_errors(baseline, check_project_v3(project_root, "full", []), args.task_id)
-        )
+        apply_archive(plan, verify_archive)
     except ArchiveWouldBreak as exc:
         print(
             "ERROR archiving would add errors to `check --full`, so it was rolled back and nothing changed:",
@@ -860,11 +865,10 @@ def archive_main(argv: list[str]) -> int:
     except OSError as exc:
         print(f"ERROR archive failed and was rolled back: {exc}", file=sys.stderr)
         return EXIT_REFUSED
-    if baseline:
-        print(
-            f"Archived {args.task_id}. check --full still fails with the {len(baseline)} error(s) it had before; "
-            "archive added none."
-        )
+    if remaining:
+        print(f"Archived {args.task_id}. check --full still fails with {len(remaining)} error(s). No new errors.")
+    elif baseline:
+        print(f"Archived {args.task_id}. check --full now passes.")
     else:
         print(f"Archived {args.task_id}. check --full still passes.")
     if plan.in_git:
