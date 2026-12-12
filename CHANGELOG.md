@@ -4,6 +4,15 @@
 
 ## Unreleased
 
+- 接手指南明确检出根目录、指定任务和决策依据。遇到缺证或同级冲突时先暂停受影响的工作，裁决后对照已安装的实现选择下一步。协议 3.0、schema 3 和项目模板保持兼容。
+- 初始化预检区分记录不存在与路径不可访问。无法核实保护范围时停止，不给出手工操作清单。CI 增加 Ubuntu Python 3.14。
+- 修正交接实验的分组，单列脚本生成的模拟通知。评分器拒绝重复键，保留 JSON 字符串中的 Unicode 分隔符，并细分决策、实现和下一步的命中情况。
+- 自定义 `AGENTS.md` 仍需人工合并。初始化预演会在其他前置检查通过后列出保留文件和缺失文件，并提示如何核对模板。预演和实际初始化仍返回 `2`，不会改写项目。
+- 离线 Memory Eval 增加自定义入口保护及独立 Git 克隆的任务与决策恢复检查。补测自动维护段、手写规则、其他任务保护和缺失引用。
+- 增加[多轮产品决定复核方法](README.md#多轮交接时复核产品决定)和[五轮合成实验](evaluation/benchmark.md#continuity)，覆盖决定替代、原文缺失、同级冲突和裁决后的恢复。
+- 增加[跨工具只读接手示例](README.md#换工具接手时先做只读核对)和[交付可靠性实验](evaluation/benchmark.md#delivery)，支持检查合成任务的最终答复、证据和风险，并离线复算配对结果。
+- 发布[短入口](evaluation/benchmark.md#recovery-pilot)和[跨工具按需读取](evaluation/benchmark.md#routing)的合成样本、评分方法与结果。短入口仅供实验。
+
 ## [v3.0.3](https://github.com/zianai/managing-vibe-project-memory/releases/tag/v3.0.3) · 2026-12-12
 
 ### 记录保护与归档恢复

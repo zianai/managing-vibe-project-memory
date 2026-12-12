@@ -12,7 +12,7 @@ TESTS_ROOT = Path(__file__).resolve().parent
 if str(TESTS_ROOT) not in sys.path:
     sys.path.insert(0, str(TESTS_ROOT))
 
-from helpers import CHECK_SCRIPT, INIT_SCRIPT, png_data_uri, run_script
+from helpers import CHECK_SCRIPT, INIT_SCRIPT, png_data_uri, run_script  # noqa: E402
 
 
 def git(project: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -97,6 +97,10 @@ def substantive_html(label: str) -> str:
 def write_png(path: Path, width: int = 32, height: int = 32) -> None:
     encoded = png_data_uri(width, height).split(",", 1)[1]
     path.write_bytes(base64.b64decode(encoded))
+
+
+def project_snapshot(root: Path) -> dict[Path, bytes | None]:
+    return {p: p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
 
 
 def write_v3_project(
@@ -1444,6 +1448,12 @@ retry_allowed: false
             self.assertEqual(again.returncode, 0)
             self.assertEqual(before, {path: path.read_bytes() for path in before})
 
+            preview = run_script(INIT_SCRIPT, str(project), "--dry-run", "--adapter", "claude")
+            self.assertEqual(preview.returncode, 0, preview.stdout + preview.stderr)
+            self.assertIn("SKIP AGENTS.md", preview.stdout)
+            self.assertIn("CREATE CLAUDE.md", preview.stdout)
+            self.assertFalse((project / "CLAUDE.md").exists())
+
             optional = root / "optional"
             result = run_script(
                 INIT_SCRIPT,
@@ -1558,6 +1568,139 @@ updated: 2026-08-19
             self.assertIn("planned initialization output is protected", checked.stderr)
             self.assertFalse((protected / "CODEX.md").exists())
             self.assertEqual(before_files, {path: path.read_bytes() for path in before_files})
+
+    def test_custom_agents_preview_lists_only_selected_targets_without_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            agents = project / "AGENTS.md"
+            agents.write_bytes(b"private owner rules\xff")
+            (project / "CODEX.md").write_text("private adapter", encoding="utf-8")
+            command = INIT_SCRIPT.with_name("project_memory.py")
+            args = (
+                "init", str(project), "--task-id", "T-007-reports",
+                "--adapter", "codex", "--adapter", "claude", "--with-milestones",
+            )
+            before = project_snapshot(project)
+            live = run_script(command, *args)
+            self.assertEqual(live.stdout, "")
+            preview = run_script(command, *args, "--dry-run")
+            for result in (live, preview):
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("manual merge is required", result.stderr)
+                self.assertNotIn("private", result.stdout + result.stderr)
+                self.assertNotIn("CREATE ", result.stdout)
+            self.assertEqual(project_snapshot(project), before)
+            self.assertEqual(
+                [line for line in preview.stdout.splitlines() if line.startswith(("KEEP ", "MISSING "))],
+                [
+                    "KEEP AGENTS.md",
+                    "MISSING project/state.yaml",
+                    "MISSING work/active/T-007-reports/task.yaml",
+                    "KEEP CODEX.md",
+                    "MISSING CLAUDE.md",
+                    "MISSING milestones/M01/milestone.yaml",
+                    "MISSING milestones/M01/brief.md",
+                ],
+            )
+            for hint in ("template agents", "template state", "template task", "check --full"):
+                self.assertIn(hint, preview.stdout)
+
+    def test_custom_agents_preview_checks_existing_authorities_before_offering_a_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            task_dir = write_v3_project(project)
+            args = (str(project), "--dry-run", "--adapter", "claude")
+            preview = run_script(INIT_SCRIPT, *args)
+            self.assertEqual(preview.returncode, 2, preview.stdout + preview.stderr)
+            self.assertIn("KEEP project/state.yaml", preview.stdout)
+            self.assertIn(f"KEEP work/active/{task_dir.name}/task.yaml", preview.stdout)
+            self.assertIn("MISSING CLAUDE.md", preview.stdout)
+            self.assertFalse((project / "CLAUDE.md").exists())
+
+            def assert_blocked(reason: str) -> None:
+                before = project_snapshot(project)
+                result = run_script(INIT_SCRIPT, *args)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("manual merge is required", result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(project_snapshot(project), before)
+
+            task = task_dir / "task.yaml"
+            other = task_dir.parent / "T-002-other"
+            other.mkdir()
+            (other / "task.yaml").write_text(
+                task.read_text(encoding="utf-8")
+                .replace(task_dir.name, other.name)
+                .replace("protected_paths: []", "protected_paths: [CLAUDE.md]"),
+                encoding="utf-8",
+            )
+            assert_blocked("planned initialization output is protected")
+            (project / "CLAUDE.md").write_text("Local rules", encoding="utf-8")
+            (project / "project/state.yaml").write_text("schema_version: 2\n", encoding="utf-8")
+            assert_blocked("existing state authority is incompatible")
+
+    def test_unsearchable_record_parent_never_yields_manual_guidance(self) -> None:
+        for protected in ("state", "focus", "other"):
+            with self.subTest(protected=protected), tempfile.TemporaryDirectory() as tmp:
+                project = Path(tmp)
+                task_dir = write_v3_project(project)
+                if protected == "other":
+                    task_dir = write_v3_project(project, task_id="T-002-other", active_task="T-001-initial")
+                record = task_dir / "task.yaml"
+                if protected == "state":
+                    record = project / "project/state.yaml"
+                    record.write_text("schema_version: 2\n", encoding="utf-8")
+                else:
+                    record.write_text(
+                        record.read_text(encoding="utf-8").replace("protected_paths: []", "protected_paths: [AGENTS.md]"),
+                        encoding="utf-8",
+                    )
+                before = project_snapshot(project)
+                mode = record.parent.stat().st_mode
+                try:
+                    record.parent.chmod(0)
+                    try:
+                        record.stat()
+                    except PermissionError:
+                        pass
+                    else:
+                        self.skipTest("current user can traverse mode 000 directories")
+                    result = run_script(INIT_SCRIPT, str(project), "--dry-run")
+                finally:
+                    record.parent.chmod(mode)
+                self.assertEqual(project_snapshot(project), before)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("cannot inspect", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_custom_agents_preview_checks_other_task_protection_when_nothing_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            other = write_v3_project(project, task_id="T-002-other") / "task.yaml"
+            write_v3_project(project)
+            other.write_text(
+                other.read_text(encoding="utf-8").replace("protected_paths: []", "protected_paths: [AGENTS.md]"),
+                encoding="utf-8",
+            )
+
+            before = project_snapshot(project)
+            preview = run_script(INIT_SCRIPT, str(project), "--dry-run")
+            self.assertEqual(preview.returncode, 2, preview.stdout + preview.stderr)
+            self.assertIn("protected by 'AGENTS.md'", preview.stderr)
+            self.assertIn("T-002-other", preview.stderr)
+            self.assertEqual(preview.stdout, "")
+            self.assertEqual(project_snapshot(project), before)
+
+            template = INIT_SCRIPT.parent.parent / "assets/project-template/AGENTS.md"
+            (project / "AGENTS.md").write_bytes(template.read_bytes())
+            before = project_snapshot(project)
+            for flags in (("--dry-run",), ()):
+                result = run_script(INIT_SCRIPT, str(project), *flags)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("SKIP AGENTS.md", result.stdout)
+                self.assertEqual(project_snapshot(project), before)
 
     def test_initializer_rejects_non_directory_ancestors_and_path_traversal_before_writes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

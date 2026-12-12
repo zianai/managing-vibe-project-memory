@@ -152,7 +152,7 @@ project-root/
 flowchart TD
     A[进入项目或新会话] --> B[读取根 AGENTS.md]
     B --> C[读取 project/state.yaml]
-    C --> D[定位 active_task]
+    C --> D[定位指定任务或默认焦点 active_task]
     D --> E[读取 task.yaml]
     E --> F[只跟随 context_refs 与 decision_refs]
     F --> G{handoff_current?}
@@ -243,9 +243,27 @@ python3 "<skill-dir>/scripts/init_project_memory.py" "<project-root>" \
   --dry-run
 ```
 
+<a id="existing-entry"></a>
+
+#### 已有 AGENTS.md 的项目
+
+如果现有入口与模板不同，预演和实际初始化都返回 `2`，保留原文件。无法检查目标或读取保护记录时，先排查访问问题，不要按文件缺失处理。预演会先检查现有状态、任务和保护路径。若发现其他阻断原因，先处理错误，再重新预演。只有入口需要人工合并时，预演会列出本次选择的目标。默认清单示例如下。
+
+```text
+KEEP AGENTS.md
+MISSING project/state.yaml
+MISSING work/active/T-001-initial/task.yaml
+```
+
+`KEEP` 表示文件已存在，`MISSING` 表示缺失。清单仅供比较。任何活动任务保护入口或待写路径时，请勿手工改动。希望沿用自定义入口时，可在单独分支上按以下步骤接入。
+
+1. 用 `python3 "<skill-dir>/scripts/project_memory.py" template agents` 查看约定。保留项目规则、自动维护的段落和已有文档，逐项核对冲突。在现有入口手工补充恢复顺序、记录位置、任务边界和授权规则。无法调和的规则先交由项目负责人决定。
+2. 同一命令换用 `template state`、`template task` 查看原始模板。仅补齐缺失且确认可写的记录，填实占位符、当前目标和验收条件。保持任务目录、任务 ID 和恢复焦点一致。不要用重定向覆盖已有文件。
+3. 运行 `python3 "<skill-dir>/scripts/project_memory.py" check "<project-root>" --full`，再让新会话按入口复述目标、限制和下一步。全检验证记录结构和引用，无法判断本地规则的语义是否一致。自定义入口仍会让后续 `init` 停止，已手工接入的项目可直接运行 `check`。
+
 ### 3. 创建最小内核
 
-确认预览后执行：
+仅在预演成功且确认创建计划后执行初始化。
 
 ```bash
 python3 "<skill-dir>/scripts/init_project_memory.py" "<project-root>" \
@@ -508,6 +526,39 @@ python3 "$MEMORY_SKILL/scripts/check_project_memory.py" "$MEMORY_PROJECT"
 读取最小必要上下文，检查 Git 状态，并在既定边界内继续。
 ```
 
+### 换工具接手时先做只读核对
+
+如果接手者看不到原会话，可以先给它这段指令，替换检出根目录与任务编号。
+
+```text
+只读恢复任务 <任务编号>。本次检出根目录是 <仓库根目录>。
+指定任务优先于 active_task。找不到指定任务时报告缺口，保留原焦点。
+从检出根目录解析 project/state.yaml 和任务引用。引用证据时只去掉检出根目录。
+先核对分支、当前提交和未提交修改。对照产品目标、当前有效决定和实际实现。
+遇到旧决定，查明替代范围。引用缺失和同级冲突要分开说明。
+按任务的实际引用核对原文。缺失路径单列，证据只列已读取的文件。
+逐项比较有效决定与实际实现。说明要改什么，或实现相符时应复验什么。
+分别说明已实现的内容和已获用户验收的内容。每个关键判断附仓库相对路径。
+如果涉及外部动作，分开列出待查编号、实际收到的回执和是否允许重试。
+缺证、冲突或结果未知时说明阻塞原因。提出下一步，先不执行。
+```
+
+自动接收结果时，只读取约定通道的最终答复。按当前任务选取字段，区分未知和不适用。缺少必填事实或证据时暂停，保留首次失败，补查原始记录。重新请求一份只读答复不会授予重做外部操作的权限。[合成任务实验](evaluation/benchmark.md#delivery)演示了怎样分开核对交付格式、事实和证据，现有项目无须新增记录或启用特定工具。
+
+### 多轮交接时复核产品决定
+
+先说明工作目录与仓库根目录的关系。比如会话在检出目录的上一级、仓库放在 `project/` 时，读取 `project/project/state.yaml`，引用仍写成 `project/state.yaml`。只按任务中的实际引用查找原文。示例或占位符查找失败时，核对真实引用后再判断是否缺证。
+
+接手者可以用下面三个问题检查交接内容。复用现有产品文档和决定记录，按需引用，不要求再建一份产品说明。
+
+1. **长期目标和边界是什么？** 从权威产品文档核对服务对象、要解决的问题和禁止事项。把草案、旧提议和当前实现分开。
+2. **哪项决定现在有效，依据是什么？** 沿原文核对替代范围和理由。缺少原件时指出缺失路径，不能把该文件列为已读证据。同级有效决定互斥时列出双方并暂停受影响的工作。已有明确裁决时复查其适用范围。
+3. **实际实现与决定是否一致？** 如果只是旧实现落后于已经明确的新决定，先说明差异并拟定变更。两者相符时再核对验证对象与结果。上次交接中的“已验收”仍需独立依据。
+
+接收者先根据任务原文和实际实现独立写出下一步，再对照交接建议。比如决定要求按备件是否齐全排序，现有配置仍按等待时间排序，就应先列出变更范围。此时测试旧配置可以确认现状，不能证明新要求已满足。如果答复同时给出有效选择和“缺证暂停”，应先核对所缺文件是否真的影响该选择。不要自动执行有矛盾的建议。
+
+[五轮合成交接实验](evaluation/benchmark.md#continuity)分别统计了产品目标、业务边界、决定依据、误放行和不必要暂停。实验中的选项与字段只用于判分。
+
 ### 完成或归档前：进行完整检查
 
 ```bash
@@ -610,7 +661,7 @@ python3 -B -m unittest discover -s tests -v
 python3 -B evaluation/run_eval.py
 ```
 
-[CI](.github/workflows/tests.yml) 在 Ubuntu 和 macOS 上分别使用 Python 3.10、3.13 运行回归测试。`test_v3_kernel.py` 检查协议内核，`test_review_findings.py`、`test_audit_findings.py` 和 `test_known_disagreements.py` 覆盖已修复问题。`test_reference_and_archive.py` 与 `test_eval_and_resources.py` 核对字段、主体、归档、资源入口和评测行为。
+[CI](.github/workflows/tests.yml) 在 Ubuntu 和 macOS 上使用 Python 3.10、3.13 运行回归测试，另在 Ubuntu 上用 Python 3.14 检查文件访问等兼容行为。`test_v3_kernel.py` 检查协议内核，`test_review_findings.py`、`test_audit_findings.py` 和 `test_known_disagreements.py` 覆盖已修复问题。`test_reference_and_archive.py` 与 `test_eval_and_resources.py` 核对字段、主体、归档、资源入口和评测行为。
 
 独立的 Ubuntu 作业运行离线 Memory Eval 并复算历史评分。离线场景用合成项目验证能否恢复任务边界、识别过期声明和阻止错误重试。CI 无需模型密钥。研究结论、适用性和局限见[架构评估](evaluation/README.md)，复算方法与另行开展的模型实验见[评测方法](evaluation/benchmark.md)。
 

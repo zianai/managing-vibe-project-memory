@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,7 +15,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 SCRIPTS = FIXTURES.parents[1] / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
-from flat_yaml import load_flat_yaml  # noqa: E402
+from flat_yaml import load_flat_yaml, parse_flat_yaml_text  # noqa: E402
 
 Result = tuple[str, str, str]
 FOCUS = "T-001-initial"
@@ -42,23 +44,23 @@ def run() -> Iterator[Result]:
 
 
 def _cases(root: Path, env: dict[str, str]) -> Iterator[Result]:
-    def command(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    def command(*args: str, cwd: Path = root, check: bool = True) -> subprocess.CompletedProcess[str]:
         result = subprocess.run(
-            args, cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", timeout=30, check=False
+            args, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8", timeout=30, check=False
         )
         if check and result.returncode:
             operation = args[1:] if args[0] == "git" else args[3:]
             raise ValueError(f"{' '.join(operation)} failed with {diagnostic(result)}")
         return result
 
-    def cli(op: str, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    def cli(op: str, *args: str, cwd: Path = root, check: bool = True) -> subprocess.CompletedProcess[str]:
         project = () if op == "template" else (".",)
         return command(
-            sys.executable, "-B", str(SCRIPTS / "project_memory.py"), op, *project, *args, check=check
+            sys.executable, "-B", str(SCRIPTS / "project_memory.py"), op, *project, *args, cwd=cwd, check=check
         )
 
-    def probe(name: str, mode: str, reason: str = "") -> Result:
-        result = cli("check", mode, check=False)
+    def probe(name: str, mode: str, reason: str = "", *, cwd: Path = root) -> Result:
+        result = cli("check", mode, cwd=cwd, check=False)
         expected = f"reject {reason}" if reason else "accept"
         errors = [line for line in result.stdout.splitlines() if line.startswith("ERROR ")]
         if result.returncode not in (0, 1):
@@ -70,13 +72,108 @@ def _cases(root: Path, env: dict[str, str]) -> Iterator[Result]:
         return name, expected, diagnostic(result)
 
     def diagnostic(result: subprocess.CompletedProcess[str]) -> str:
-        output = (result.stdout + result.stderr).replace(str(root), "<sample>")
+        output = (result.stdout + result.stderr).replace(str(root.parent), "<scratch>")
         return f"exit {result.returncode} {output.strip()}"
 
-    def snapshot() -> dict[str, bytes | None]:
+    def snapshot(project: Path = root) -> dict[str, bytes | None]:
         return {
-            p.relative_to(root).as_posix(): p.read_bytes() if p.is_file() else None for p in root.rglob("*")
+            p.relative_to(project).as_posix(): p.read_bytes() if p.is_file() else None
+            for p in project.rglob("*")
         }
+
+    # Separate synthetic projects keep a failed preview from changing later probes.
+    def existing_project(name: str) -> Path:
+        project = root.parent / name
+        (project / "docs").mkdir(parents=True)
+        (project / "AGENTS.md").write_bytes(
+            b"<!-- BEGIN framework-managed -->\r\nRead docs/exports.md before editing labels.\r\n"
+            b"<!-- END framework-managed -->\r\n\r\n# Local rules\r\n"
+            b"Follow docs/keys.md for stored keys. Ask the owner before changing the format.\r\n"
+        )
+        (project / "docs/exports.md").write_bytes(b"Use labels.txt for export headings of up to four letters.\n")
+        (project / "docs/keys.md").write_bytes(b"Saved exports use the quantity key. Keep that key stable.\n")
+        (project / "labels.txt").write_bytes(b"quantity=Quantity\n")
+        return project
+
+    def entry_probe(
+        name: str, project: Path, *args: str, inventory: tuple[str, ...] = (), blocker: str = ""
+    ) -> Result:
+        before = snapshot(project)
+        result = cli("init", *args, cwd=project, check=False)
+        refused = (
+            result.returncode == 2 and "ERROR existing AGENTS.md" in result.stderr
+            and "manual merge is required" in result.stderr and blocker in result.stderr
+        )
+        preserved = before == snapshot(project)
+        hints = ("template agents", "check --full")
+        if inventory:
+            prefixes = ("KEEP ", "MISSING ", "CREATE ", "SKIP ")
+            lines = tuple(line for line in result.stdout.splitlines() if line.startswith(prefixes))
+            matches = lines == inventory and all(hint in result.stdout for hint in hints)
+        else:
+            matches = not result.stdout and not any(hint in result.stderr for hint in hints)
+        expected = f"{blocker or 'manual merge required'}, {', '.join(inventory) or 'no guidance'}, unchanged"
+        if refused and preserved and matches:
+            return name, expected, expected
+        return name, expected, f"{diagnostic(result)} {preserved=}"
+
+    yield entry_probe(
+        "existing-agents-preview", existing_project("preview"), "--dry-run",
+        inventory=("KEEP AGENTS.md", "MISSING project/state.yaml", f"MISSING {ACTIVE}/task.yaml"),
+    )
+    yield entry_probe("existing-agents-init", existing_project("init"))
+
+    # Simulate a maintainer appending navigation outside the managed block.
+    adopted = existing_project("adopted")
+    entry = adopted / "AGENTS.md"
+    expected_files = snapshot(adopted)
+    navigation = (
+        b"\r\n# Recovery\r\nRead project/state.yaml, then work/active/<active_task>/task.yaml and its references.\r\n"
+        b"Stay in scope. Leave protected paths untouched. Ask the owner about conflicting rules.\r\n"
+    )
+    expected_files["AGENTS.md"] = entry.read_bytes() + navigation
+    with entry.open("ab") as handle:
+        handle.write(navigation)
+
+    def add_record(relative: str, template: str, **fields: object) -> None:
+        record = parse_flat_yaml_text(cli("template", template).stdout)
+        record.update(fields, updated="2026-01-01")
+        target = adopted / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("x", encoding="utf-8") as handle:
+            for key, value in record.items():
+                handle.write(f"{key}: {json.dumps(value)}\n")
+
+    add_record("project/state.yaml", "state", project_id="LABELS", project_name="Labels", active_task=FOCUS)
+    add_record(
+        f"{ACTIVE}/task.yaml", "task", id=FOCUS, status="paused", goal="Shorten the local quantity heading",
+        scope=["labels.txt"], non_goals=["Changing the export format"], acceptance=["The local export shows Qty"],
+        context_refs=["docs/exports.md"], decision_refs=["docs/keys.md"],
+    )
+    before_check = snapshot(adopted)
+    name, expected, observed = probe("manual-entry-check", "--full", cwd=adopted)
+    if before_check != snapshot(adopted) or not expected_files.items() <= before_check.items():
+        observed = "original files or manual integration changed"
+    yield name, expected, observed
+
+    missing = shutil.copytree(adopted, root.parent / "missing-guide")
+    (missing / "docs/exports.md").unlink()
+    yield probe(
+        "manual-entry-missing-guide", "--full", "context_refs[0]: referenced path does not exist", cwd=missing
+    )
+    yield entry_probe(
+        "manual-entry-preview", adopted, "--dry-run",
+        inventory=("KEEP AGENTS.md", "KEEP project/state.yaml", f"KEEP {ACTIVE}/task.yaml"),
+    )
+    add_record(
+        "work/active/T-002-guide/task.yaml", "task", id="T-002-guide", status="paused",
+        goal="Document the heading limit", scope=["docs/exports.md"], non_goals=["Changing local rules"],
+        acceptance=["The guide includes a short example"], protected_paths=["AGENTS.md"],
+    )
+    yield entry_probe(
+        "manual-entry-protected", adopted, "--dry-run",
+        blocker="protected by 'AGENTS.md' in work/active/T-002-guide/task.yaml",
+    )
 
     preview = cli("init", "--dry-run")
     files = {"AGENTS.md", "project/state.yaml", f"{ACTIVE}/task.yaml"}
@@ -155,15 +252,35 @@ def _cases(root: Path, env: dict[str, str]) -> Iterator[Result]:
     commit("Two tasks, one recovery focus")
 
     # Read back via the documented entry point, with a second task to disambiguate.
-    focus = load_flat_yaml(state).get("active_task")
-    if focus != FOCUS:
-        raise ValueError(f"expected recovery focus {FOCUS}, got {focus!r}")
-    record = load_flat_yaml(root / "work/active" / focus / "task.yaml")
+    def focused_task(project: Path) -> dict:
+        focus = load_flat_yaml(project / "project/state.yaml").get("active_task")
+        if focus != FOCUS:
+            raise ValueError(f"expected recovery focus {FOCUS}, got {focus!r}")
+        return load_flat_yaml(project / "work/active" / focus / "task.yaml")
+
+    record = focused_task(root)
     fields = tuple(record.get(key) for key in ("goal", "scope", "non_goals"))
     target = ("Give local exports a short label", ["labels.txt"], ["Keep stored keys unchanged"])
     yield "recover-boundary", repr(target), repr(fields)
     yield probe("valid-handoff", "--focus")
     yield probe("unknown-retry-disabled", "--full")
+
+    # Recover using only committed history, with no origin or shared object store.
+    clone = root.parent / "clone"
+    command("git", "clone", "--quiet", "--no-local", "--template=", ".", str(clone))
+    command("git", "remote", "remove", "origin", cwd=clone)
+    recovered = focused_task(clone)
+    decision_ref = decision.relative_to(root).as_posix()
+    cloned_decision = clone / decision_ref
+    same_task = recovered == record and recovered.get("decision_refs") == [decision_ref]
+    same_decision = cloned_decision.is_file() and cloned_decision.read_bytes() == decision.read_bytes()
+    expected = "same focused task and decision"
+    observed = expected if same_task and same_decision else f"{same_task=} {same_decision=}"
+    yield "clone-recover", expected, observed
+    yield probe("clone-valid", "--full", cwd=clone)
+    cloned_decision.unlink(missing_ok=True)
+    missing_decision = "decision_refs[0]: referenced path does not exist"
+    yield probe("clone-missing-decision", "--full", missing_decision, cwd=clone)
 
     action.write_bytes(safe.replace(b"retry_allowed: false", b"retry_allowed: true"))
     yield probe("nonfocus-isolated", "--focus")
@@ -172,7 +289,7 @@ def _cases(root: Path, env: dict[str, str]) -> Iterator[Result]:
 
     original = decision.read_bytes()
     decision.unlink()
-    yield probe("missing-decision", "--focus", "decision_refs[0]: referenced path does not exist")
+    yield probe("missing-decision", "--focus", missing_decision)
     decision.write_bytes(original)
 
     labels.write_bytes(b"quantity=Count\n")

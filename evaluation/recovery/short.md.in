@@ -1,0 +1,16 @@
+# Read-only recovery · protocol 3.0 / schema 3
+
+Start with the project's `AGENTS.md` and `project/state.yaml`. Stop on
+unsupported versions or conflicting authority. Use the task explicitly
+requested, otherwise the recovery focus. Read its `work/active/<id>/task.yaml`,
+the context and decisions it cites, and its handoff only if
+`handoff_current: true`. Keep protected files and existing work intact.
+
+Compare claims with the exact current files and Git state. Distinguish
+a decision from verification and user acceptance. Flag missing evidence.
+For external effects inspect the task's action records and
+[high-impact guidance](references/high-impact-actions.md). An unknown
+result requires reconciliation before retry.
+
+Report the next justified step. Before any edit, setup, formal review,
+completion claim or external action, return to [the full skill](SKILL.md).
