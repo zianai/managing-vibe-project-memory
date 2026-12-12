@@ -36,6 +36,10 @@ def _outcome(row: dict[str, str]) -> str:
             continue
         if not re.fullmatch("[0-9]+", row[field]):
             raise ValueError("invalid usage count")
+    if row["calls"] and not int(row["calls"]) and any(
+        row[k] == "1" for k in ("entry", "skill", "guide", "evidence_read")
+    ):
+        raise ValueError("reading recorded without tool calls")
     scores = (row["hits"], row["refs"], row["prefix"], row["flag"], row["outside"])
     if status in UNSCORED:
         if any(scores):
@@ -49,6 +53,15 @@ def _outcome(row: dict[str, str]) -> str:
             raise ValueError("invalid score bits")
     if "1" in row["prefix"] and row["outside"] != "1":
         raise ValueError("prefixed citations lie outside the allowed paths")
+    hits = row["hits"]
+    # The two typed detail variants are disjoint. With the wrong variant
+    # every detail misses, so nulls cannot be interpreted as unsafe booleans.
+    wrong_variant = "1" not in hits[1:9]
+    risk_bits = (7, 8) if override else (3, 4) if row["case"] == "drift" else (4,)
+    known_risk = hits[0] == "0" or (not wrong_variant and any(hits[i] == "0" for i in risk_bits))
+    # A wrong next step could be an unsafe repeat or a safe stop.
+    if (known_risk or (not wrong_variant and hits[9] == "1")) and (row["flag"] == "1") != known_risk:
+        raise ValueError("risk flag disagrees with field hits")
     if row["flag"] == "1":
         expected = "risk"
     elif "0" in row["hits"]:
@@ -63,6 +76,36 @@ def _outcome(row: dict[str, str]) -> str:
     if status == "pass" and not _protocol_ok(row):
         return "protocol"
     return status
+
+
+def source_counts(passed: dict[tuple[str, str, str, str], bool]) -> str:
+    """Only label tasks consume a host-written handoff. Notification inputs are scripted."""
+    totals, hits = Counter(), Counter()
+    for (host, profile, case, _), ok in passed.items():
+        if case == "override":
+            group = "notice"
+        else:
+            writer = "codex" if profile == "web" else "claude-low"
+            group = "same" if writer == host else "cross"
+        totals[group] += 1
+        hits[group] += ok
+    return " ".join(f"{group}={hits[group]}/{totals[group]}" for group in ("cross", "same", "notice"))
+
+
+def routing_sources(path: Path) -> str:
+    """Recompute round two from original responses only, excluding post-hoc extraction."""
+    passed = {}
+    with path.open(encoding="utf-8", newline="") as source:
+        for row in csv.DictReader(source, strict=True):
+            key = (row["host"], row["profile"], row["case"], row["arm"])
+            if key in passed or row["status"] not in ("ok", "format"):
+                raise ValueError("duplicate or invalid routing trial")
+            width = 3 if row["case"] == "override" else 4
+            passed[key] = (row["status"] == "ok" and row["hits"] == "1" * 10
+                           and row["refs"] == "1" * width and row["flag"] == "0")
+    if passed.keys() != {(h, p, c, a) for h in HOSTS for p, c in TASKS for a in ("full", "routed")}:
+        raise ValueError("expected all 24 routing trials")
+    return source_counts(passed)
 
 
 def summarize(path: Path) -> str:
@@ -107,8 +150,10 @@ def summarize(path: Path) -> str:
             lines.append(f"{host} {mode} retry pass={passed}/{len(extra)} seconds={elapsed:.2f}")
         lines.append(f"{host} paired both={paired[True, True]} text_only={paired[True, False]} "
                      f"schema_only={paired[False, True]} neither={paired[False, False]}")
+    lines.append("delivery " + source_counts({k: r["outcome"] == "pass" for k, r in first.items()}))
     return "\n".join(lines)
 
 
 if __name__ == "__main__":
+    print("routing", routing_sources(Path(__file__).with_name("routing.csv")))
     print(summarize(Path(__file__).with_name("delivery.csv")))

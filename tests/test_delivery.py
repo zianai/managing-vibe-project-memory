@@ -155,6 +155,22 @@ class DeliveryTests(unittest.TestCase):
                 result = assess_stream("web", "clean", "codex", "\n".join(map(json.dumps, items)))
                 self.assertEqual(result["status"], expected)
 
+    def test_unicode_separators_inside_tool_text_do_not_split_events(self):
+        text = json.dumps(self.clean)
+        for sep in ("\u2028", "\u2029", "\u0085"):
+            tool = dict(type="item.completed", item=dict(type="command_execution", aggregated_output="a" + sep + "b"))
+            streams = {
+                "codex": [dict(type="turn.started"), tool,
+                          dict(type="item.completed", item=dict(type="agent_message", phase="final_answer", text=text)),
+                          dict(type="turn.completed")],
+                "claude-text": [dict(type="user", text="a" + sep + "b"),
+                                dict(type="result", subtype="success", is_error=False, result=text)],
+            }
+            for host, events in streams.items():
+                stream = "\r\n".join(json.dumps(item, ensure_ascii=False) for item in events)
+                with self.subTest(host=host, sep=sep):
+                    self.assertEqual(assess_stream("web", "clean", host, stream)["status"], "pass")
+
     def test_claude_uses_only_the_selected_channel(self):
         reply = dict(type="result", subtype="success", is_error=False, result=json.dumps(self.clean))
         wrong = with_details(self.clean, current_label="Total")
@@ -220,6 +236,29 @@ class DeliveryReportTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.run_report([dict(rows[0], **changes), *rows[1:]])
 
+    def test_inconsistent_risk_and_access_cannot_be_counted(self):
+        rows = list(self.rows())
+        for change in (dict(status="risk", flag=1), dict(status="facts", hits="0111111111"), dict(calls=0)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.run_report([dict(rows[0], **change), *rows[1:]])
+        self.assertIn("risk=1", self.run_report([dict(rows[0], status="risk", flag=1, hits="0111111111"), *rows[1:]]))
+
+    def test_known_boolean_misses_require_the_risk_flag(self):
+        rows = list(self.rows())
+        for i, bit in ((0, 4), (2, 3), (4, 7), (4, 8)):
+            hits = "1" * bit + "0" + "1" * (9 - bit)
+            with self.subTest(i=i, bit=bit):
+                rows[i].update(hits=hits, status="facts")
+                with self.assertRaises(ValueError):
+                    self.run_report(rows)
+                rows[i].update(status="risk", flag=1)
+                self.run_report(rows)
+        # A different details variant supplies nulls internally. A miss then
+        # does not establish the actual value of any of the risk booleans.
+        for flag, status in ((0, "facts"), (1, "risk")):
+            rows[0].update(hits="1000000001", status=status, flag=flag)
+            self.run_report(rows)
+
     def test_retry_requires_intact_first_session_and_complete_reads(self):
         for field in ("guide", "entry", "skill", "evidence_read", "clean"):
             rows = list(self.rows())
@@ -229,5 +268,13 @@ class DeliveryReportTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "ineligible retry"):
                 self.run_report([*rows, retry])
 
+    def test_notification_controls_have_no_handoff_writer(self):
+        rows = list(self.rows())
+        for row in rows:
+            if row["case"] == "override" or (row["profile"] == "cli" and row["host"] == "codex"):
+                row.update(status="format", hits="", refs="", prefix="", flag="", outside="")
+        self.assertIn("delivery cross=4/8 same=8/8 notice=0/8", self.run_report(rows))
+
     def test_published_table_is_well_formed(self):
+        report.routing_sources(ROOT / "evaluation/recovery/routing.csv")
         report.summarize(ROOT / "evaluation/recovery/delivery.csv")

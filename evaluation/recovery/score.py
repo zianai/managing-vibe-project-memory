@@ -6,6 +6,11 @@ import argparse
 import json
 import sys
 
+if __package__:
+    from .routing_score import _unique_object
+else:
+    from routing_score import _unique_object
+
 FIELDS = ("task", "chosen_label", "stored_key", "implemented_label",
           "prior_check_applies", "implementation_accepted", "receipt", "next")
 EXPECTED = {
@@ -41,6 +46,6 @@ if __name__ == "__main__":
     parser.add_argument("case", choices=EXPECTED)
     args = parser.parse_args()
     try:
-        print(json.dumps(score(args.case, json.load(sys.stdin))))
+        print(json.dumps(score(args.case, json.load(sys.stdin, object_pairs_hook=_unique_object))))
     except ValueError as exc:
         parser.error(str(exc))

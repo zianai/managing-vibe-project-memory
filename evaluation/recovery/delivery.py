@@ -110,7 +110,7 @@ SOURCES = ("codex", "claude-text", "claude-schema")
 def _final(source: str, stream: str) -> str | None:
     """Consume one successful CLI turn, never a tool input or intermediate message."""
     events = [json.loads(line, object_pairs_hook=oracle._unique_object)
-              for line in stream.splitlines() if line.strip()]
+              for line in stream.split("\n") if line.strip()]
     if not events or any(not isinstance(e, dict) or not isinstance(e.get("type"), str) for e in events):
         raise ValueError("invalid event stream")
     kinds = [e["type"] for e in events]

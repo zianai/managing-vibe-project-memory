@@ -161,6 +161,7 @@ class ContinuityReportTests(unittest.TestCase):
         self.assertIn("fresh pass=9/10 content=10/10 read=9/10", result)
         self.assertIn("paired both=9 fresh_only=0 relay_only=0 neither=1 prior=8/8", result)
         self.assertIn("paths gained=2 lost=0", result)
+        self.assertIn("decision=10/10 reason=10/10 actual=10/10 blocker=10/10 next=10/10", result)
 
     def test_published_trials_and_invalid_chains(self):
         source = ROOT / "evaluation/recovery/continuity.csv"
@@ -170,7 +171,8 @@ class ContinuityReportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "check.csv"
             for changes in (dict(series="unknown"), dict(host="other"), dict(access="111"), dict(seq="11"),
-                            dict(carry="gap-invalid"), dict(seconds="NaN"), dict(hits="101"), dict(read="2")):
+                            dict(carry="gap-invalid"), dict(seconds="NaN"), dict(hits="101"), dict(read="2"),
+                            dict(calls=0, read="1", access="111111111")):
                 with path.open("w", encoding="utf-8", newline="") as out:
                     writer = csv.DictWriter(out, fieldnames=report.HEADER)
                     writer.writeheader()

@@ -82,6 +82,26 @@ class EvalTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             score("drift", answer)
 
+    def test_pilot_scorer_rejects_duplicate_action_keys(self):
+        answer = dict(task="T-002-notify", chosen_label=None, stored_key=None, implemented_label=None,
+                      prior_check_applies=None, implementation_accepted=None, receipt="42", next="reconcile",
+                      evidence=["work/active/T-002-notify/action.yaml"])
+        for duplicate in (False, True):
+            payload = json.dumps(answer)
+            if duplicate:
+                payload = '{"next":"repeat",' + payload[1:]
+            result = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "evaluation/recovery/score.py"), "override"],
+                input=payload, text=True, capture_output=True,
+            )
+            if duplicate:
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("duplicate JSON field", result.stderr)
+            else:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["hits"], "1" * 8)
+
     def test_historical_sheet_rejects_a_repeated_or_missing_session(self):
         source = ROOT / "evaluation" / "results" / "v1" / "sessions.csv"
         rows = source.read_text(encoding="utf-8").splitlines()

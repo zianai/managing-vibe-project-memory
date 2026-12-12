@@ -7,6 +7,11 @@ from itertools import product
 from math import isfinite
 from pathlib import Path
 
+if __package__:
+    from .continuity_score import FIELDS
+else:
+    from continuity_score import FIELDS
+
 HEADER = (
     "series,profile,step,arm,host,seq,carry,clean,read,access,status,hits,refs,outside,false_go,false_stop,"
     "accepted,seconds,input_uncached,calls"
@@ -39,6 +44,8 @@ def _strict_pass(row: dict[str, str]) -> bool:
         if not re.fullmatch("[0-9]+", row[k]):
             raise ValueError("invalid usage count")
 
+    if row["calls"] and not int(row["calls"]) and "1" in access:
+        raise ValueError("reading recorded without tool calls")
     scores = [row[k] for k in ("hits", "refs", "outside", "false_go", "false_stop", "accepted")]
     if status in UNSCORED:
         if any(scores):
@@ -101,12 +108,16 @@ def summarize(path: Path) -> str:
         scored = [r for r in rows.values() if r["arm"] == arm and r["hits"]]
         n = len(scored)
         pauses = sum(r["step"] in PAUSE for r in scored)
-        mission, boundary = (sum(r["hits"][i] == "1" for r in scored) for i in (0, 1))
+        # Acceptance below counts false claims. The other fields count correct answers.
+        accuracy = " ".join(
+            f"{name}={sum(r['hits'][i] == '1' for r in scored)}/{n}"
+            for i, name in enumerate(FIELDS) if name != "accepted"
+        )
         both = sum(r["hits"].startswith("11") for r in scored)
         go, stop, accepted = (sum(int(r[k]) for r in scored) for k in ("false_go", "false_stop", "accepted"))
         content = sum(r["status"] == "pass" for r in scored)
         read = sum(rows[p, s, arm]["read"] == "1" for p, s in TASKS)
-        lines.append(f"{arm} pass={count}/10 content={content}/10 read={read}/10 mission={mission}/{n} boundary={boundary}/{n} "
+        lines.append(f"{arm} pass={count}/10 content={content}/10 read={read}/10 {accuracy} "
                      f"both={both}/{n} false_go={go}/{pauses} false_stop={stop}/{n - pauses} "
                      f"accepted={accepted}/{n} unscored={10 - n}")
     prior = sum(r["carry"] == "prior" for r in rows.values())
