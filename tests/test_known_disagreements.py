@@ -1,8 +1,8 @@
-"""Regression tests for the Known Disagreements in references/field-reference.md.
+"""Regression tests for task flags and the Known Disagreements in references/field-reference.md.
 
-Each class covers one numbered item that changed the checker (1, 6, 8, 9b). Every
-test except those named ``test_guard_*`` fails on 17a7ef2 and describes the
-target behavior; ``test_guard_*`` tests pin behavior that already worked.
+The numbered sections cover items that changed the checker (1, 6, 8, 9b).
+Their regression cases fail on 17a7ef2. The invalid-flag cases fail on
+02b3048. Tests named ``test_guard_*`` pin behavior that already worked.
 
 Run from the repository root:
 
@@ -38,6 +38,40 @@ def sha256_review(artifact: Path, artifact_ref: str, mode: str | None) -> str:
         "- Evidence inspected: the exact artifact bytes named by the subject.\n"
         "- Findings: none; the artifact matches the agreed content.\n"
     )
+
+
+class TaskBooleanTest(ProjectCase):
+    flags = (
+        "review_current", "handoff_current", "completion_claim", "implementation_started",
+        "material_deviation", "human_completion_reserved",
+    )
+
+    def test_invalid_task_flags_cannot_silently_deactivate_checks(self) -> None:
+        for raw in ('"true"', "'false'", "null", "[]", "[true]", "1", "0", "yes"):
+            with self.subTest(raw=raw):
+                self.write_task(render_task(**dict.fromkeys(self.flags, raw)))
+                result = self.check("--full")
+                for field in self.flags:
+                    self.assertFailsWith(result, f"{field} must be an unquoted boolean (true or false)")
+
+    def test_guard_false_or_omitted_flags_allow_extensions(self) -> None:
+        for fields in ({}, dict.fromkeys(self.flags, "false")):
+            with self.subTest(fields=fields):
+                self.write_task(render_task(x_review_current='"true"', residual_risk="deferred", **fields))
+                self.assertPasses(self.check("--focus"))
+
+    def test_guard_true_flags_still_activate_their_checks(self) -> None:
+        for field, overrides, expected in (
+            ("review_current", {}, "requires review_ref"),
+            ("handoff_current", {}, "handoff_current requires handoff_ref"),
+            ("completion_claim", {"unresolved_choices": "[layout]"}, "unresolved product choices"),
+            ("implementation_started", {"unresolved_choices": "[layout]"}, "unresolved product choices"),
+            ("material_deviation", {"status": "done"}, "set completion_acceptance_ref"),
+            ("human_completion_reserved", {"status": "done"}, "set completion_acceptance_ref"),
+        ):
+            with self.subTest(field=field):
+                self.write_task(render_task(**{field: "true"}, **overrides))
+                self.assertFailsWith(self.check("--focus"), expected)
 
 
 # ---------------------------------------------------------------------------

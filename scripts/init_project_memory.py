@@ -11,7 +11,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from check_project_memory import v3_core_placeholder
+from check_project_memory import v3_core_placeholder, v3_protected_paths, v3_protection_covers
 from flat_yaml import load_flat_yaml, unquoted_integer_hint
 
 
@@ -23,11 +23,21 @@ TASK_ID_RE = re.compile(
 )
 
 
-def protected_path_covers_output(protected: str, output: Path) -> bool:
-    candidate = Path(protected)
-    if candidate.is_absolute() or ".." in candidate.parts or candidate == Path("."):
-        return False
-    return candidate == output or candidate in output.parents
+def planned_output_conflict(
+    project_root: Path,
+    task_path: Path,
+    protected: object,
+    planned_outputs: tuple[Path, ...],
+) -> str | None:
+    label = f"{task_path.relative_to(project_root)}:protected_paths"
+    errors: list[str] = []
+    paths = v3_protected_paths(project_root, protected, label, errors)
+    if errors:
+        return errors[0]
+    for value, candidate in paths:
+        if any(v3_protection_covers(project_root, candidate, output) for output in planned_outputs):
+            return f"planned initialization output is protected by '{value}' in {label}; manual merge is required"
+    return None
 
 
 def incompatible_existing_authority(
@@ -36,13 +46,30 @@ def incompatible_existing_authority(
     planned_outputs: tuple[Path, ...],
 ) -> str | None:
     state_path = project_root / "project" / "state.yaml"
-    task_path = project_root / "work" / "active" / task_id / "task.yaml"
-    for kind, path in (("state", state_path), ("task", task_path)):
-        if not path.exists():
+    active = project_root / "work" / "active"
+    task_path = active / task_id / "task.yaml"
+    authorities = [("state", state_path), ("task", task_path)]
+    if planned_outputs:
+        # A different recovery focus does not release an active task's protections.
+        try:
+            children = sorted(active.iterdir())
+        except FileNotFoundError:
+            children = []
+        except OSError as exc:
+            return f"cannot inspect work/active for protected paths: {exc}"
+        for child in children:
+            if child == task_path.parent or not child.is_dir():
+                continue
+            other = child / "task.yaml"
+            if TASK_ID_RE.fullmatch(child.name) or other.exists():
+                authorities.append(("task", other))
+    for kind, path in authorities:
+        if path in (state_path, task_path) and not path.exists():
             continue
+        if path.is_symlink() or not path.is_file():
+            return f"missing regular {kind} authority: {path.relative_to(project_root)}"
         try:
             record = load_flat_yaml(path)
-            raw = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             return f"existing {kind} authority is unreadable or malformed: {path.relative_to(project_root)}: {exc}"
         if record.get("schema_version") != 3 or str(record.get("protocol_version") or "") != "3.0":
@@ -50,6 +77,15 @@ def incompatible_existing_authority(
                 f"existing {kind} authority is incompatible with protocol 3.0: {path.relative_to(project_root)}"
                 + unquoted_integer_hint("schema_version", record.get("schema_version"), 3)
             )
+        if kind == "task" and planned_outputs:
+            try:
+                conflict = planned_output_conflict(project_root, path, record.get("protected_paths"), planned_outputs)
+            except (OSError, ValueError, RuntimeError) as exc:
+                return f"cannot inspect {path.relative_to(project_root)}:protected_paths: {exc}"
+            if conflict:
+                return conflict
+            if path != task_path:
+                continue  # Only the initialization target needs the remaining compatibility checks.
         required = (
             ("project_id", "project_name", "status", "active_task", "updated")
             if kind == "state"
@@ -85,18 +121,6 @@ def incompatible_existing_authority(
                 or record.get("completion_claim") is True
             ):
                 return f"placeholder task may only remain proposed: {path.relative_to(project_root)}"
-            protected = record.get("protected_paths")
-            protected_values = protected if isinstance(protected, list) else [protected]
-            for raw_protected in protected_values:
-                value = str(raw_protected or "").strip()
-                if value and any(
-                    protected_path_covers_output(value, output)
-                    for output in planned_outputs
-                ):
-                    return (
-                        f"planned initialization output is protected by '{value}'; "
-                        "manual merge is required"
-                    )
         missing = [key for key in required if key not in record]
         if missing:
             return f"existing {kind} authority is incomplete ({', '.join(missing)}): {path.relative_to(project_root)}"
@@ -341,11 +365,8 @@ def initialize(
             return 2
 
     # Only outputs that will be created can violate a protection; existing ones are skipped.
-    incompatibility = incompatible_existing_authority(
-        project_root,
-        task_id,
-        tuple(relative for relative in targets if not (project_root / relative).exists()),
-    )
+    planned_outputs = tuple(relative for relative in targets if not (project_root / relative).exists())
+    incompatibility = incompatible_existing_authority(project_root, task_id, planned_outputs)
     if incompatibility:
         print(f"ERROR {incompatibility}", file=sys.stderr)
         return 2
@@ -377,6 +398,8 @@ def initialize(
         if target.exists():
             print(f"SKIP {relative}")
             continue
+        if relative not in planned_outputs:
+            return fail_after_writes(f"initialization target disappeared after preflight: {relative}")
         print(f"CREATE {relative}")
         if dry_run:
             continue
