@@ -27,7 +27,9 @@ python3 "<skill-dir>/scripts/project_memory.py" check "<project-root>" --full
 
 ### 归档注意事项
 
-Git 项目请使用准确的 `work/archive` 目录名。稀疏检出隐藏必要的忽略规则时，请在完整检出中重试。归档预演无法排除并发修改或内容过滤器的影响。提交前按工具提示核对暂存清单，避免强制加入私有文件。
+- 归档只更新[协议记录中的路径](references/continuity-kernel.md#archiving)，保留笔记、决策正文和其他历史归档的原文。请根据 `WARNING` 人工检查仍指向旧位置的链接。
+- 在 Git 项目根目录先确认 `git rev-parse --is-inside-work-tree` 输出 `true`，并使用准确的 `work/archive` 目录名。稀疏检出隐藏必要的忽略规则时，请在完整检出中重试。
+- 先用 `archive --dry-run` 预览。实际归档后重新运行 `check --full`。预演无法排除并发修改或内容过滤器的影响，提交前请核对暂存清单，避免强制加入私有文件。若归档返回 `3`，请停止操作，根据 `RESIDUE` 和 `BACKUP` 提示检查未恢复的文件。
 
 ## [v3.0.2](https://github.com/zianai/managing-vibe-project-memory/releases/tag/v3.0.2) · 2026-10-19
 
