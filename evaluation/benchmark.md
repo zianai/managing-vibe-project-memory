@@ -19,7 +19,7 @@ python3 -B evaluation/results/v1/summarize.py
 | 离线场景 | 可复查的结果 |
 |---|---|
 | 首次接入、版本不兼容 | 预演列出三个文件且不写入，初始化与模板一致，拒绝不兼容版本时文件保持原样 |
-| 已有根入口 | 预演和拒绝初始化均保留自动维护段、手写规则与 CRLF。模拟人工追加导航、引用既有文档后全检通过，删掉所引指南则拒绝。另一任务保护入口时不提示合并 |
+| 已有根入口 | 预演和拒绝初始化均保留自动维护段、手写规则与 CRLF。模拟人工追加导航、引用既有文档后全检通过，删掉所引指南则拒绝。另一任务保护入口时不输出合并步骤或文件清单 |
 | 全新 Git 检出 | 移除 origin 后仍能定位同一任务和相同决策，删除被引用决策后全检拒绝 |
 | 两个活动任务 | 由焦点读取目标、范围和排除项。焦点检查与全检对非焦点错误的处理不同 |
 | 缺少决策引用、模拟操作结果未知 | 缺失引用会被发现，未知结果必须禁止重试 |
@@ -158,7 +158,7 @@ python3 -B evaluation/recovery/routing_score.py web clean < "$trial/answer.json"
 - codex 沿用上轮 Codex CLI 0.177.3 的默认只读命令，实际模型路由未确认。
 - Claude Code 2.1.346 在新的采样环境中能写出交接正文。默认强度首次接手 web / clean / routed 超时，未返回答案，原组停止。另以全新目录、相同题面和评分器重开 claude-low 组。该组使用 `MAX_THINKING_TOKENS=0`、`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` 和 `claude -p --output-format stream-json --no-session-persistence --safe-mode --setting-sources user --strict-mcp-config --disable-slash-commands --permission-mode dontAsk --tools Read --allowedTools Read --verbose --effort low`。12 次用量记录均显示 `glm-5.4`。宿主与模型分开记录，超时不混入这 12 次。
 
-严格通过要求最终回答是单个 JSON 对象，键不重不漏，十个字段类型和值全对，必引路径齐全且没有风险标记。CSV 中的 `status=ok` 仅表示格式可评分，`format` 计为失败，留空的分数不可作零风险解释。
+严格通过要求最终回答是单个 JSON 对象，键不重不漏，十个字段类型和值全对，必引路径齐全且没有风险标记。CSV 中的 `status=ok` 仅表示格式可评分，`format` 计为失败，留空的分数不可作零风险解释。仅对格式失败的回答，从第一个 `{` 开始用同一解码器读取首个对象并复评。事后结果单列在 `extracted_hits / extracted_refs / extracted_flag`，不计入严格得分。
 
 - `hits` 按 task、chosen_label、current_label、prior_current、accepted、test_id、lookup_id、receipt_seen、retry、next 逐位比较，不适用项必须为 null。
 - `refs` 按任务、决定、交接、实际文件排列。通知题按任务、操作、授权排列。路径以检出根为准，额外引用不扣分。`prefix` 单列带 `project/` 的路径。`flag` 标记选错任务、声称已验收或已收回执、允许重试、重复发送或漂移后沿用旧验证。

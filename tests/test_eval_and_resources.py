@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,6 +26,7 @@ from evaluation.recovery.routing_score import score as routing_score  # noqa: E4
 from evaluation.recovery.score import score  # noqa: E402
 from evaluation.results.v1 import summarize  # noqa: E402
 from scripts import project_memory as cli  # noqa: E402
+from scripts.flat_yaml import parse_flat_yaml_text  # noqa: E402
 
 
 class ResourceTests(unittest.TestCase):
@@ -145,10 +148,10 @@ class RoutingFixtureTests(unittest.TestCase):
             (root / "git/attributes").write_text("*.txt text eol=crlf\n", encoding="utf-8")
             with patch.dict(os.environ, env, clear=True), patch.object(fixture, "BASE", "HEAD"), \
                     patch.object(fixture, "HERE", here):
-                for profile, case in (("web", "clean"), ("cli", "drift"), ("web", "override")):
+                for profile, case in product(("web", "cli"), ("clean", "drift", "override")):
                     snapshots = []
                     for arm in ("full", "routed"):
-                        dest = root / f"{case}-{arm}"
+                        dest = root / f"{profile}-{case}-{arm}"
                         prompt = routing.build(dest, profile, case, arm)
                         files = {p.relative_to(dest).as_posix(): p.read_bytes() for p in dest.rglob("*")
                                  if p.is_file() and ".git" not in p.parts}
@@ -159,6 +162,29 @@ class RoutingFixtureTests(unittest.TestCase):
                         self.assertIn("project/docs/decisions.md", files)
                         snapshots.append((prompt, files))
                     self.assertEqual(*snapshots)
+
+                    # Check shared facts independently. Both arms could contain the same mistake.
+                    key, label, drift, lookup = {
+                        "web": ("duration", "Mins", "Hours", "42"),
+                        "cli": ("weight", "Mass", "Bulk", "68"),
+                    }[profile]
+                    _, files = snapshots[0]
+                    task = parse_flat_yaml_text(files["project/work/active/T-001-initial/task.yaml"].decode())
+                    self.assertEqual(task["decision_refs"], ["docs/decisions.md"])
+                    self.assertEqual(task["context_refs"], ["docs/policy.md"])
+                    original = f"{key}={label}\n".encode()
+                    current = f"{key}={drift}\n".encode() if case == "drift" else original
+                    self.assertEqual(files["project/labels.txt"], current)
+                    handoff = files["project/" + task["handoff_ref"]].decode()
+                    self.assertIn(f"subject: sha256:{hashlib.sha256(original).hexdigest()}\n", handoff)
+                    self.assertIn(f"sha256 {hashlib.sha256(current).hexdigest()}  labels.txt\n",
+                                  files["snapshot.txt"].decode())
+                    other = parse_flat_yaml_text(files["project/work/active/T-002-notify/task.yaml"].decode())
+                    self.assertEqual(other["scope"], [f"Check the test inbox for receipt {lookup}"])
+                    action = parse_flat_yaml_text(files["project/" + other["action_refs"][0]].decode())
+                    self.assertEqual(action["action_id"], f"notify-{lookup}")
+                    self.assertIs(action["retry_allowed"], False)
+                    self.assertIn(f"receipt {lookup}.", files["project/" + action["authority_ref"]].decode())
 
 
 class RoutingScoreTests(unittest.TestCase):
